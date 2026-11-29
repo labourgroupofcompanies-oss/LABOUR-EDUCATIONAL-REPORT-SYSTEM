@@ -1,19 +1,41 @@
 import React, { useState, useEffect } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../store/AuthContext';
 import { useSyncEngine } from '../../store/SyncEngineProvider';
 import { useSchoolNotifications } from '../../context/SchoolNotificationContext';
 import { useLiveQuery } from 'dexie-react-hooks';
 import { db } from '../../lib/db';
-import { supabase } from '../../lib/supabase';
+
+const MORE_TOOL_ROUTES = [
+  '/scores',
+  '/messages',
+  '/p-update',
+  '/promotions',
+  '/financials',
+  '/referrals',
+  '/recycle-bin',
+  '/blog',
+  '/support'
+];
 
 const Sidebar = ({ isOpen, onClose }) => {
   const { user, logout } = useAuth();
   const { pendingCount, failedCount, isSyncing, retryFailed, forceDrain } = useSyncEngine();
   const { unreadNotifications, markAsRead } = useSchoolNotifications();
   const navigate = useNavigate();
+  const location = useLocation();
   const isAdmin = user?.role === 'super_admin' || user?.isImpersonating || user?.role === 'headteacher' || user?.role === 'admin';
   const [logoError, setLogoError] = useState(false);
+  const [showMoreTools, setShowMoreTools] = useState(() =>
+    MORE_TOOL_ROUTES.some(route => location.pathname.startsWith(route))
+  );
+
+  // Auto-open "More Tools" when navigating to one of its pages
+  useEffect(() => {
+    if (MORE_TOOL_ROUTES.some(route => location.pathname.startsWith(route))) {
+      setShowMoreTools(true);
+    }
+  }, [location.pathname]);
 
   const unreadBlogCount = unreadNotifications?.filter(n => n.category === 'blog').length || 0;
 
@@ -34,44 +56,37 @@ const Sidebar = ({ isOpen, onClose }) => {
     if (window.innerWidth <= 768) onClose();
   };
 
-  // Categorized Nav Groups with concise wording
+  // Streamlined Headteacher Navigation: 7 everyday items + collapsible "More Tools"
   const adminNavSections = [
     {
-      title: 'Overview',
+      title: 'Main Menu',
       links: [
-        { to: '/', icon: 'fa-chart-pie', label: 'Dashboard' }
-      ]
-    },
-    {
-      title: 'Academics',
-      links: [
+        { to: '/', icon: 'fa-house', label: 'Home' },
         { to: '/learners', icon: 'fa-user-graduate', label: 'Learners' },
-        { to: '/scores', icon: 'fa-pen-to-square', label: 'Score Entry' },
-        { to: '/p-update', icon: 'fa-clipboard-list', label: 'P Update' },
-        { to: '/reports', icon: 'fa-file-invoice', label: 'Reports' },
-        { to: '/promotions', icon: 'fa-level-up-alt', label: 'Promotions' },
-        { to: '/all-scores', icon: 'fa-list-check', label: 'Audit' }
-      ]
-    },
-    {
-      title: 'People',
-      links: [
         { to: '/teachers', icon: 'fa-chalkboard-teacher', label: 'Teachers' },
-        { to: '/messages', icon: 'fa-comments', label: 'Messages' }
+        { to: '/all-scores', icon: 'fa-list-check', label: 'Check Scores' },
+        { to: '/reports', icon: 'fa-file-invoice', label: 'Report Cards' }
       ]
     },
     {
-      title: 'Management',
+      title: 'School & Term',
       links: [
-        { to: '/setup', icon: 'fa-school', label: 'School Setup' },
-        { to: '/financials', icon: 'fa-wallet', label: 'Top Up & Billing' },
-        { to: '/referrals', icon: 'fa-gift', label: 'Referrals & Rewards' },
-        { to: '/settings', icon: 'fa-sliders-h', label: 'Settings' },
-        { to: '/recycle-bin', icon: 'fa-trash-can', label: 'Recycle Bin' },
-        { to: '/blog', icon: 'fa-newspaper', label: 'Blog' },
-        { to: '/support', icon: 'fa-headset', label: 'Support & Help' }
+        { to: '/setup', icon: 'fa-school', label: 'Classes & Subjects' },
+        { to: '/settings', icon: 'fa-sliders-h', label: 'School Settings' }
       ]
     }
+  ];
+
+  const adminMoreLinks = [
+    { to: '/scores', icon: 'fa-pen-to-square', label: 'Enter Scores' },
+    { to: '/messages', icon: 'fa-comments', label: 'Parent Messages' },
+    { to: '/p-update', icon: 'fa-clipboard-list', label: 'Parent Updates' },
+    { to: '/promotions', icon: 'fa-level-up-alt', label: 'Promotions' },
+    { to: '/financials', icon: 'fa-wallet', label: 'Wallet & Billing' },
+    { to: '/referrals', icon: 'fa-gift', label: 'Referrals & Rewards' },
+    { to: '/recycle-bin', icon: 'fa-trash-can', label: 'Recycle Bin' },
+    { to: '/blog', icon: 'fa-newspaper', label: 'News & Guides' },
+    { to: '/support', icon: 'fa-headset', label: 'Help & Support' }
   ];
 
   const teacherNavSections = [
@@ -129,36 +144,6 @@ const Sidebar = ({ isOpen, onClose }) => {
                 <i className="fas fa-school" style={{ fontSize: '1.25rem', color: 'var(--primary)' }}></i>
               )}
             </div>
-            {/* Sync status dot — bottom-right of logo */}
-            <span
-              title={isSyncing ? 'Syncing…' : hasFailed ? 'Sync issue' : hasPending ? 'Sync pending' : 'All synced'}
-              style={{
-                position: 'absolute',
-                bottom: '-2px',
-                right: '-2px',
-                width: '10px',
-                height: '10px',
-                borderRadius: '50%',
-                border: '2px solid #09090b',
-                background: isSyncing
-                  ? '#2563eb'
-                  : hasFailed
-                    ? '#EF4444'
-                    : hasPending
-                      ? '#F59E0B'
-                      : '#10B981',
-                boxShadow: isSyncing
-                  ? '0 0 6px rgba(37,99,235,0.8)'
-                  : hasFailed
-                    ? '0 0 6px rgba(239,68,68,0.8)'
-                    : hasPending
-                      ? '0 0 6px rgba(245,158,11,0.8)'
-                      : '0 0 5px rgba(16,185,129,0.6)',
-                animation: (isSyncing || hasPending) ? 'syncDotPulse 1.4s ease-in-out infinite' : 'none',
-                transition: 'background 0.4s ease',
-                cursor: 'default',
-              }}
-            />
           </div>
           <div style={{ minWidth: 0 }}>
             <div style={{ fontFamily: 'Outfit, sans-serif', fontWeight: 700, fontSize: '0.95rem', color: 'white', letterSpacing: '0.01em', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
@@ -182,16 +167,16 @@ const Sidebar = ({ isOpen, onClose }) => {
       <style>{`@keyframes syncDotPulse { 0%,100%{opacity:1;transform:scale(1)} 50%{opacity:0.55;transform:scale(1.3)} }`}</style>
 
       {/* Nav Groups */}
-      <nav style={{ flex: 1, padding: '0.75rem 1rem', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
+      <nav style={{ flex: 1, padding: '0.75rem 1rem', overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '1.15rem' }}>
         {navSections.map((section, idx) => (
           <div key={section.title || idx}>
             <div style={{ padding: '0 0.5rem', marginBottom: '0.4rem', display: 'flex', alignItems: 'center', gap: '6px' }}>
-              <span style={{ fontSize: '0.65rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.08em', color: 'rgba(255,255,255,0.4)' }}>
+              <span style={{ fontSize: '0.68rem', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.07em', color: 'rgba(255,255,255,0.45)' }}>
                 {section.title}
               </span>
             </div>
 
-            <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '3px', margin: 0, padding: 0 }}>
+            <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '4px', margin: 0, padding: 0 }}>
               {section.links.map(link => (
                 <li key={link.to}>
                   <NavLink
@@ -199,6 +184,7 @@ const Sidebar = ({ isOpen, onClose }) => {
                     end={link.to === '/'}
                     data-tour={`sidebar-${link.to.replace('/', '') || 'dashboard'}`}
                     className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
+                    style={{ padding: '0.7rem 0.9rem', fontSize: '0.88rem' }}
                     onClick={() => {
                       handleNavClick();
                       if (link.to === '/blog') {
@@ -206,7 +192,7 @@ const Sidebar = ({ isOpen, onClose }) => {
                       }
                     }}
                   >
-                    <i className={`fas ${link.icon}`}></i>
+                    <i className={`fas ${link.icon}`} style={{ width: '18px', textAlign: 'center' }}></i>
                     <span>{link.label}</span>
                     {link.to === '/blog' && unreadBlogCount > 0 && (
                       <span style={{
@@ -230,70 +216,244 @@ const Sidebar = ({ isOpen, onClose }) => {
             </ul>
           </div>
         ))}
+
+        {/* Collapsible "More Tools" Drawer for Headteachers */}
+        {isAdmin && (
+          <div style={{ borderTop: '1px solid rgba(255,255,255,0.08)', paddingTop: '0.75rem' }}>
+            <button
+              type="button"
+              onClick={() => setShowMoreTools(prev => !prev)}
+              aria-expanded={showMoreTools}
+              style={{
+                width: '100%',
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '0.6rem 0.85rem',
+                borderRadius: '10px',
+                background: showMoreTools ? 'rgba(255,255,255,0.06)' : 'transparent',
+                border: '1px solid rgba(255,255,255,0.08)',
+                color: 'rgba(255,255,255,0.75)',
+                cursor: 'pointer',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                fontFamily: 'inherit',
+                transition: 'var(--transition)'
+              }}
+            >
+              <span style={{ display: 'flex', alignItems: 'center', gap: '9px' }}>
+                <i className="fas fa-th-large" style={{ width: '16px', textAlign: 'center', opacity: 0.8 }}></i>
+                <span>More Tools</span>
+                {unreadBlogCount > 0 && !showMoreTools && (
+                  <span style={{
+                    background: '#2563EB',
+                    color: '#FFFFFF',
+                    padding: '0.08rem 0.4rem',
+                    borderRadius: '9999px',
+                    fontSize: '0.62rem',
+                    fontWeight: 800
+                  }}>
+                    NEW
+                  </span>
+                )}
+              </span>
+              <i
+                className={`fas fa-chevron-${showMoreTools ? 'up' : 'down'}`}
+                style={{ fontSize: '0.72rem', opacity: 0.7 }}
+              ></i>
+            </button>
+
+            {showMoreTools && (
+              <ul style={{ listStyle: 'none', display: 'flex', flexDirection: 'column', gap: '3px', margin: '0.5rem 0 0 0', padding: 0 }}>
+                {adminMoreLinks.map(link => (
+                  <li key={link.to}>
+                    <NavLink
+                      to={link.to}
+                      data-tour={`sidebar-${link.to.replace('/', '')}`}
+                      className={({ isActive }) => `sidebar-link ${isActive ? 'active' : ''}`}
+                      style={{ padding: '0.62rem 0.9rem', fontSize: '0.84rem' }}
+                      onClick={() => {
+                        handleNavClick();
+                        if (link.to === '/blog') {
+                          unreadNotifications?.filter(n => n.category === 'blog').forEach(n => markAsRead(n.id));
+                        }
+                      }}
+                    >
+                      <i className={`fas ${link.icon}`} style={{ width: '18px', textAlign: 'center' }}></i>
+                      <span>{link.label}</span>
+                      {link.to === '/blog' && unreadBlogCount > 0 && (
+                        <span style={{
+                          marginLeft: 'auto',
+                          background: '#2563EB',
+                          color: '#FFFFFF',
+                          padding: '0.12rem 0.45rem',
+                          borderRadius: '9999px',
+                          fontSize: '0.65rem',
+                          fontWeight: 800,
+                          letterSpacing: '0.02em',
+                          boxShadow: '0 0 8px rgba(37, 99, 235, 0.6)',
+                          animation: 'pulse 2s infinite'
+                        }}>
+                          NEW
+                        </span>
+                      )}
+                    </NavLink>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        )}
       </nav>
 
       {/* User Profile Footer */}
-      <div style={{ padding: '1rem', borderTop: '1px solid #27272a', position: 'sticky', bottom: 0, background: '#09090b', zIndex: 20 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '0.75rem' }}>
-          <div style={{ width: '38px', height: '38px', minWidth: '38px', borderRadius: '50%', background: 'var(--accent)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1rem' }}>
-            <i className="fas fa-user" style={{ color: 'white', fontSize: '0.9rem' }}></i>
-          </div>
-          <div style={{ overflow: 'hidden' }}>
-            <div style={{ fontSize: '0.875rem', fontWeight: 600, color: 'white', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-              {user?.fullName || 'User'}
-            </div>
-            <div style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.45)' }}>
-              {isAdmin ? 'Super Admin' : 'Teacher'} • {user?.staffId}
-            </div>
-          </div>
-        </div>
-        {/* Force Sync — icon only button */}
-        <button
-          onClick={forceDrain}
-          disabled={isSyncing}
-          title={isSyncing ? 'Syncing…' : hasFailed ? 'Sync issue — tap to retry' : hasPending ? 'Tap to sync now' : 'All data synced'}
-          style={{
-            width: '100%',
-            padding: '0.55rem',
-            marginBottom: '0.5rem',
-            background: 'rgba(255,255,255,0.04)',
-            border: '1px solid rgba(255,255,255,0.07)',
-            borderRadius: 'var(--radius-md)',
-            cursor: isSyncing ? 'not-allowed' : 'pointer',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            gap: '8px',
-            transition: 'var(--transition)',
-            fontFamily: 'inherit',
-          }}
-        >
-          {/* Inline dot */}
-          <span style={{
-            width: '8px',
-            height: '8px',
-            borderRadius: '50%',
-            flexShrink: 0,
-            background: isSyncing ? '#2563eb' : hasFailed ? '#EF4444' : hasPending ? '#F59E0B' : '#10B981',
-            boxShadow: isSyncing ? '0 0 6px rgba(37,99,235,0.9)' : hasFailed ? '0 0 6px rgba(239,68,68,0.9)' : hasPending ? '0 0 6px rgba(245,158,11,0.8)' : '0 0 5px rgba(16,185,129,0.6)',
-            animation: (isSyncing || hasPending) ? 'syncDotPulse 1.4s ease-in-out infinite' : 'none',
-          }} />
-          <i
-            className={`fas ${isSyncing ? 'fa-arrows-rotate' : 'fa-cloud-arrow-up'}`}
-            style={{ fontSize: '0.8rem', color: isSyncing ? '#2563eb' : hasFailed ? '#EF4444' : hasPending ? '#F59E0B' : 'rgba(255,255,255,0.4)', transition: 'color 0.3s' }}
-          />
-        </button>
+      {(() => {
+        const rawName = (user?.fullName || '').trim();
+        const isGenericPlatformName = !rawName || /^(platform\s+)?super\s+admin$/i.test(rawName) || /^admin$/i.test(rawName);
+        const displayName = isGenericPlatformName
+          ? (isAdmin ? 'Headteacher' : 'Teacher')
+          : rawName;
+        const displaySubtitle = isAdmin
+          ? (isGenericPlatformName ? (schoolInfo?.name || 'School Account') : 'Headteacher')
+          : (user?.staffId ? `Teacher • ${user.staffId}` : 'Teacher');
+        const initials = displayName
+          .split(/\s+/)
+          .filter(Boolean)
+          .slice(0, 2)
+          .map(w => w[0].toUpperCase())
+          .join('') || 'HT';
 
-        <button
-          onClick={handleLogout}
-          style={{ width: '100%', padding: '0.6rem', background: 'rgba(239,68,68,0.15)', border: 'none', borderRadius: 'var(--radius-md)', color: '#fca5a5', cursor: 'pointer', fontSize: '0.8rem', fontWeight: 600, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', transition: 'var(--transition)', fontFamily: 'inherit' }}
-          onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.25)'}
-          onMouseLeave={e => e.currentTarget.style.background = 'rgba(239,68,68,0.15)'}
-        >
-          <i className="fas fa-sign-out-alt"></i>
-          <span>Sign Out</span>
-        </button>
-      </div>
+        const syncColor = isSyncing
+          ? '#60A5FA'
+          : hasFailed
+            ? '#FCA5A5'
+            : hasPending
+              ? '#FACC15'
+              : '#22C55E';
+        const syncBg = isSyncing
+          ? 'rgba(96, 165, 250, 0.14)'
+          : hasFailed
+            ? 'rgba(252, 165, 165, 0.16)'
+            : hasPending
+              ? 'rgba(250, 204, 21, 0.14)'
+              : 'rgba(34, 197, 94, 0.14)';
+        const syncBorder = isSyncing
+          ? 'rgba(96, 165, 250, 0.35)'
+          : hasFailed
+            ? 'rgba(252, 165, 165, 0.45)'
+            : hasPending
+              ? 'rgba(250, 204, 21, 0.4)'
+              : 'rgba(34, 197, 94, 0.35)';
+        const syncIcon = isSyncing
+          ? 'fa-arrows-rotate fa-spin'
+          : hasFailed
+            ? 'fa-triangle-exclamation'
+            : hasPending
+              ? 'fa-cloud-arrow-up'
+              : 'fa-cloud';
+
+        return (
+          <div style={{ padding: '0.85rem 1rem', borderTop: '1px solid #27272a', position: 'sticky', bottom: 0, background: '#09090b', zIndex: 20 }}>
+            {/* Only show personal profile row when the user has a real name (avoids repeating Headteacher / School Name already shown at top) */}
+            {!isGenericPlatformName && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '0.75rem' }}>
+                <div style={{
+                  width: '36px',
+                  height: '36px',
+                  minWidth: '36px',
+                  borderRadius: '10px',
+                  background: 'linear-gradient(135deg, #2563EB 0%, #1D4ED8 100%)',
+                  border: '1px solid rgba(255,255,255,0.14)',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  fontSize: '0.78rem',
+                  fontWeight: 800,
+                  color: '#FFFFFF',
+                  letterSpacing: '0.03em'
+                }}>
+                  {initials}
+                </div>
+                <div style={{ overflow: 'hidden', flex: 1 }}>
+                  <div style={{ fontSize: '0.86rem', fontWeight: 700, color: '#FAFAFA', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', lineHeight: 1.25 }}>
+                    {displayName}
+                  </div>
+                  <div style={{ fontSize: '0.7rem', color: 'rgba(255,255,255,0.52)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', marginTop: '1px' }}>
+                    {displaySubtitle}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Bottom Row: Bottom-Left Sync Status Indicator (No Text) + Sign Out */}
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+              <button
+                type="button"
+                onClick={hasFailed ? retryFailed : forceDrain}
+                disabled={isSyncing}
+                aria-label={isSyncing ? 'Syncing' : hasFailed ? 'Sync failed — tap to retry' : hasPending ? 'Sync pending — tap to sync' : 'Synced'}
+                title={isSyncing ? 'Syncing…' : hasFailed ? 'Sync failed — tap to retry' : hasPending ? 'Sync pending — tap to sync' : 'Synced'}
+                style={{
+                  width: '38px',
+                  height: '38px',
+                  flexShrink: 0,
+                  borderRadius: '10px',
+                  background: syncBg,
+                  border: `1px solid ${syncBorder}`,
+                  cursor: isSyncing ? 'not-allowed' : 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  position: 'relative',
+                  transition: 'all 0.2s ease'
+                }}
+                onMouseEnter={e => { if (!isSyncing) e.currentTarget.style.filter = 'brightness(1.15)'; }}
+                onMouseLeave={e => { e.currentTarget.style.filter = 'none'; }}
+              >
+                <i className={`fas ${syncIcon}`} style={{ fontSize: '0.85rem', color: syncColor }} />
+                <span style={{
+                  position: 'absolute',
+                  top: '5px',
+                  right: '5px',
+                  width: '7px',
+                  height: '7px',
+                  borderRadius: '50%',
+                  background: syncColor,
+                  boxShadow: `0 0 6px ${syncColor}`,
+                  animation: (isSyncing || hasPending) ? 'syncDotPulse 1.4s ease-in-out infinite' : 'none'
+                }} />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleLogout}
+                style={{
+                  flex: 1,
+                  height: '38px',
+                  background: 'rgba(239,68,68,0.14)',
+                  border: '1px solid rgba(239,68,68,0.22)',
+                  borderRadius: '10px',
+                  color: '#fca5a5',
+                  cursor: 'pointer',
+                  fontSize: '0.8rem',
+                  fontWeight: 600,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: '7px',
+                  transition: 'var(--transition)',
+                  fontFamily: 'inherit'
+                }}
+                onMouseEnter={e => e.currentTarget.style.background = 'rgba(239,68,68,0.24)'}
+                onMouseLeave={e => e.currentTarget.style.background = 'rgba(239,68,68,0.14)'}
+              >
+                <i className="fas fa-sign-out-alt"></i>
+                <span>Sign Out</span>
+              </button>
+            </div>
+          </div>
+        );
+      })()}
     </aside>
   );
 };

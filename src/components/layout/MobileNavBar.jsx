@@ -3,11 +3,15 @@ import { NavLink } from 'react-router-dom';
 import { useAuth } from '../../store/AuthContext';
 import { useSyncEngine } from '../../store/SyncEngineProvider';
 
-const MobileNavBar = () => {
+const MobileNavBar = ({ onMenuClick, isMenuOpen }) => {
   const { user } = useAuth();
-  const { pendingCount, isSyncing } = useSyncEngine();
+  const { pendingCount, failedCount } = useSyncEngine();
 
-  const isTeacher = user?.role !== 'super_admin';
+  const isAdmin =
+    user?.role === 'super_admin' ||
+    user?.isImpersonating ||
+    user?.role === 'headteacher' ||
+    user?.role === 'admin';
 
   const teacherTabs = [
     { to: '/', icon: 'fa-house', label: 'Home', end: true },
@@ -19,15 +23,14 @@ const MobileNavBar = () => {
   const adminTabs = [
     { to: '/', icon: 'fa-house', label: 'Home', end: true },
     { to: '/learners', icon: 'fa-user-graduate', label: 'Learners' },
-    { to: '/all-scores', icon: 'fa-list-check', label: 'All Scores' },
+    { to: '/all-scores', icon: 'fa-list-check', label: 'Scores' },
     { to: '/reports', icon: 'fa-file-invoice', label: 'Reports' },
-    { to: '/settings', icon: 'fa-user-gear', label: 'Settings' },
   ];
 
-  const tabs = isTeacher ? teacherTabs : adminTabs;
+  const tabs = isAdmin ? adminTabs : teacherTabs;
 
   return (
-    <nav className="mobile-bottom-nav">
+    <nav className="mobile-bottom-nav" aria-label="Primary mobile navigation">
       {tabs.map((t, idx) => (
         <NavLink
           key={idx}
@@ -45,6 +48,41 @@ const MobileNavBar = () => {
           <span className="mobile-nav-label">{t.label}</span>
         </NavLink>
       ))}
+
+      {isAdmin && onMenuClick && (
+        <button
+          type="button"
+          onClick={onMenuClick}
+          className={`mobile-nav-item ${isMenuOpen ? 'active' : ''}`}
+          aria-label="Open full menu"
+          style={{
+            background: 'none',
+            border: 'none',
+            cursor: 'pointer',
+            fontFamily: 'inherit',
+            position: 'relative'
+          }}
+        >
+          <div className="mobile-nav-icon-wrap">
+            <i className={`fas ${isMenuOpen ? 'fa-times' : 'fa-bars'}`}></i>
+            {(failedCount > 0 || pendingCount > 0) && (
+              <span
+                style={{
+                  position: 'absolute',
+                  top: '2px',
+                  right: '4px',
+                  width: '8px',
+                  height: '8px',
+                  borderRadius: '50%',
+                  background: failedCount > 0 ? '#FCA5A5' : '#FACC15',
+                  border: '1.5px solid #09090b'
+                }}
+              />
+            )}
+          </div>
+          <span className="mobile-nav-label">Menu</span>
+        </button>
+      )}
     </nav>
   );
 };

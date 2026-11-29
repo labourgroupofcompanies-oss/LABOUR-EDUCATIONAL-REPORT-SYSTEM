@@ -1,6 +1,8 @@
 import { useEffect } from 'react';
-import { BrowserRouter as Router, Routes, Route, Navigate, useNavigate } from 'react-router-dom';
+import { BrowserRouter as Router, Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { AuthProvider, ProtectedRoute } from './store/AuthContext';
+import HeadteacherCopilotDrawer from './components/headteacher/HeadteacherCopilotDrawer';
+import TeacherCopilotDrawer from './components/teacher/TeacherCopilotDrawer';
 import Login from './pages/auth/Login';
 import Onboarding from './pages/auth/Onboarding';
 import { supabase } from './lib/supabase';
@@ -71,6 +73,29 @@ const AuthListener = () => {
 };
 
 
+const GlobalAICopilot = () => {
+  const location = useLocation();
+  const path = (location.pathname || '').toLowerCase();
+  const isExcludedRoute =
+    path === '/login' ||
+    path === '/register' ||
+    path === '/join' ||
+    path === '/onboarding' ||
+    path === '/reset-password' ||
+    path.startsWith('/parent') ||
+    path.startsWith('/verify-receipt') ||
+    path.startsWith('/privacy');
+
+  if (isExcludedRoute) return null;
+
+  return (
+    <>
+      <HeadteacherCopilotDrawer />
+      <TeacherCopilotDrawer />
+    </>
+  );
+};
+
 function App() {
   useEffect(() => {
     // One-time self-healing reset for DODI-PAPASE RC JHS test referral and notifications
@@ -92,6 +117,7 @@ function App() {
         <MobileInstallPrompt />
         <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
           <AuthListener />
+          <GlobalAICopilot />
           <Routes>
             <Route path="/login" element={<Login />} />
             <Route path="/register" element={<Onboarding />} />

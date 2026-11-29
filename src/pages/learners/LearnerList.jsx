@@ -1,4 +1,5 @@
 import React, { useState, useRef, useCallback, useEffect, useMemo } from 'react';
+import { Link } from 'react-router-dom';
 import Layout from '../../components/layout/Layout';
 import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
@@ -1287,12 +1288,12 @@ const LearnerList = () => {
       if (navigator.onLine) {
         try {
           if (l.supabaseId) {
-            await supabase.from('report_scores').delete().eq('learner_id', l.supabaseId).catch(() => null);
-            await supabase.from('report_summaries').delete().eq('learner_id', l.supabaseId).catch(() => null);
-            await supabase.from('report_learners').delete().eq('id', l.supabaseId).catch(() => null);
+            await supabase.from('report_scores').delete().eq('learner_id', l.supabaseId);
+            await supabase.from('report_summaries').delete().eq('learner_id', l.supabaseId);
+            await supabase.from('report_learners').delete().eq('id', l.supabaseId);
           }
           if (l.regNumber && user.schoolId) {
-            await supabase.from('report_learners').delete().eq('reg_number', l.regNumber).eq('school_id', user.schoolId).catch(() => null);
+            await supabase.from('report_learners').delete().eq('reg_number', l.regNumber).eq('school_id', user.schoolId);
           }
         } catch (cloudDelErr) {
           console.warn('[LearnerList] Direct cloud delete notice:', cloudDelErr);
@@ -1539,17 +1540,17 @@ const LearnerList = () => {
           color: #09090B;
         }
         .learner-act-btn.btn-register {
-          background: #09090B;
+          background: #2563EB;
           color: #FFFFFF;
-          border-color: #09090B;
-          box-shadow: 0 2px 8px rgba(9, 9, 11, 0.18);
+          border-color: #2563EB;
+          box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
         }
         .learner-act-btn.btn-register i {
           color: #FFFFFF;
         }
         .learner-act-btn.btn-register:hover {
-          background: #18181B;
-          border-color: #18181B;
+          background: #1D4ED8;
+          border-color: #1D4ED8;
         }
 
         @media (max-width: 900px) {
@@ -1592,12 +1593,62 @@ const LearnerList = () => {
         }
       `}</style>
 
+      {/* Friendly Guide Strip: 2 Easy Ways to Register Learners */}
+      <div style={{
+        background: (!classes || classes.length === 0) ? '#FFFBEB' : '#EFF6FF',
+        border: `1px solid ${(!classes || classes.length === 0) ? '#FDE68A' : '#BFDBFE'}`,
+        borderRadius: '14px',
+        padding: '0.9rem 1.15rem',
+        marginBottom: '1rem',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '0.5rem'
+      }}>
+        {(!classes || classes.length === 0) ? (
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '0.75rem' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', color: '#92400E', fontSize: '0.84rem', fontWeight: 700 }}>
+              <i className="fas fa-triangle-exclamation" style={{ color: '#D97706' }}></i>
+              <span>Before registering learners, please create your school classes first.</span>
+            </div>
+            <Link
+              to="/setup"
+              style={{
+                padding: '0.45rem 0.9rem',
+                borderRadius: '8px',
+                background: '#D97706',
+                color: '#FFFFFF',
+                fontSize: '0.8rem',
+                fontWeight: 800,
+                textDecoration: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px'
+              }}
+            >
+              <span>Set Up Classes</span>
+              <i className="fas fa-arrow-right"></i>
+            </Link>
+          </div>
+        ) : (
+          <>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800, fontSize: '0.84rem', color: '#1E3A8A' }}>
+              <i className="fas fa-circle-info" style={{ color: '#2563EB' }}></i>
+              <span>2 easy ways to register learners:</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(230px, 1fr))', gap: '0.5rem', fontSize: '0.78rem', color: '#1E40AF' }}>
+              <div><strong>One by one:</strong> Tap <strong>Register Learner</strong> — student number is created automatically.</div>
+              <div><strong>Whole class (Excel):</strong> Tap <strong>Excel Form</strong>, fill in names, then tap <strong>Upload Excel</strong>.</div>
+            </div>
+          </>
+        )}
+      </div>
+
       {/* Page Header */}
       <div className="page-header" style={{ flexWrap: 'wrap', gap: '1rem', alignItems: 'center' }}>
-        <div style={{ display: 'flex', gap: '.75rem', flex: 1, minWidth: 300, flexWrap: 'wrap' }}>
+        <div style={{ display: 'flex', gap: '.75rem', flex: 1, minWidth: 260, flexWrap: 'wrap' }}>
           <div style={{ position: 'relative', flex: '2 1 200px' }}>
             <i className="fas fa-search" style={{ position: 'absolute', left: 14, top: '50%', transform: 'translateY(-50%)', color: '#94a3b8', fontSize: '.9rem' }}></i>
-            <input type="text" className="form-input" style={{ paddingLeft: '2.75rem', height: 44, borderRadius: 12, border: '1.5px solid #e2e8f0', width: '100%', fontSize: '.95rem' }} placeholder="Search learners..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
+            <input type="text" className="form-input" style={{ paddingLeft: '2.75rem', height: 44, borderRadius: 12, border: '1.5px solid #e2e8f0', width: '100%', fontSize: '.95rem' }} placeholder="Search learners by name or ID..." value={searchTerm} onChange={e => setSearchTerm(e.target.value)} />
           </div>
           <div style={{ position: 'relative', flex: '1 1 150px' }}>
             <select className="form-input" style={{ height: 44, borderRadius: 12, border: '1.5px solid #e2e8f0', appearance: 'none', paddingRight: '2rem', width: '100%', fontSize: '.95rem', background: '#fff' }} value={selectedClass} onChange={e => setSelectedClass(e.target.value)}>
@@ -1610,27 +1661,38 @@ const LearnerList = () => {
         </div>
         
         <div className="learners-action-bar" data-tour="learners-actions">
-          {/* 1. Download Excel Template */}
+          {/* 1. Register Learner (Primary) */}
           <button 
-            type="button" 
-            className="learner-act-btn btn-template"
-            onClick={handleDownloadTemplate}
-            title="Download formatted Excel registration template"
+            type="button"
+            className="learner-act-btn btn-register" 
+            onClick={openModal}
+            title="Register a new learner"
           >
-            <i className="fas fa-file-arrow-down"></i>
-            <span>Download Template</span>
+            <i className="fas fa-user-plus"></i>
+            <span>Register Learner</span>
           </button>
 
-          {/* 2. Import Excel */}
+          {/* 2. Upload Excel */}
           <button 
             type="button"
             className="learner-act-btn btn-import" 
             onClick={() => fileInputExcelRef.current?.click()} 
             disabled={importing}
-            title="Import learners from filled Excel file"
+            title="Upload learners from a filled Excel file"
           >
-            {importing ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-file-excel"></i>}
-            <span>{importing ? 'Processing…' : 'Import Excel'}</span>
+            {importing ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-file-excel" style={{ color: '#16A34A' }}></i>}
+            <span>{importing ? 'Processing…' : 'Upload Excel'}</span>
+          </button>
+
+          {/* 3. Download Excel Form */}
+          <button 
+            type="button" 
+            className="learner-act-btn btn-template"
+            onClick={handleDownloadTemplate}
+            title="Download blank Excel form to fill in learner names"
+          >
+            <i className="fas fa-file-arrow-down"></i>
+            <span>Excel Form</span>
           </button>
           
           <input 
@@ -1641,18 +1703,18 @@ const LearnerList = () => {
             onChange={handleExcelImport} 
           />
 
-          {/* 3. Reassign Numbers */}
+          {/* 4. Fix Registration Numbers */}
           <button 
             type="button" 
             className="learner-act-btn btn-reassign" 
             onClick={openReassignModal}
-            title="Batch reassign registration numbers"
+            title="Automatically re-number learners in order"
           >
             <i className="fas fa-sort-numeric-down"></i>
-            <span>Reassign Numbers</span>
+            <span>Fix IDs</span>
           </button>
 
-          {/* 4. Refresh / Sync from Cloud */}
+          {/* 5. Refresh / Sync from Cloud */}
           <button 
             type="button" 
             className="learner-act-btn btn-sync-refresh" 
@@ -1662,17 +1724,6 @@ const LearnerList = () => {
           >
             <i className={`fas fa-rotate ${isRefreshing ? 'fa-spin' : ''}`}></i>
             <span>{isRefreshing ? 'Syncing…' : 'Refresh'}</span>
-          </button>
-
-          {/* 5. Register Learner */}
-          <button 
-            type="button"
-            className="learner-act-btn btn-register" 
-            onClick={openModal}
-            title="Register a new learner"
-          >
-            <i className="fas fa-user-plus"></i>
-            <span>Register Learner</span>
           </button>
         </div>
       </div>

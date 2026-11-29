@@ -7,6 +7,7 @@ import SubjectManager from './components/SubjectManager';
 import SetupMatrixAudit from './components/SetupMatrixAudit';
 import ClassDetailDrawer from './components/ClassDetailDrawer';
 import SetupWizard from './components/SetupWizard';
+import SetupFlowBar from '../../components/headteacher/SetupFlowBar';
 
 const STANDARD_CLASSES = [
   { name: 'KG 1', category: 'early grade', teachingMode: 'class_teacher' },
@@ -195,17 +196,20 @@ const SchoolSetup = () => {
 
       <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', maxWidth: '1280px', margin: '0 auto', width: '100%' }}>
         
+        {/* Unified School Setup & Info Switcher */}
+        <SetupFlowBar active="setup" />
+
         {/* Premium Dark Banner */}
         <div className="setup-header-banner">
           <div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 9px', borderRadius: '999px', background: 'rgba(37, 99, 235, 0.2)', border: '1px solid rgba(37, 99, 235, 0.35)', color: '#60A5FA', fontSize: '0.72rem', fontWeight: 800, marginBottom: '0.5rem' }}>
-              <i className="fas fa-shield-halved"></i> Academic Architecture
+              <i className="fas fa-school"></i> Step 2: Classes &amp; Subjects
             </div>
             <h1 style={{ fontFamily: 'Outfit, sans-serif', fontSize: '1.65rem', fontWeight: 800, margin: '0 0 4px', letterSpacing: '-0.02em', color: '#FFFFFF' }}>
-              School Setup
+              Classes &amp; Subjects
             </h1>
-            <p style={{ margin: 0, color: '#A1A1AA', fontSize: '0.84rem', maxWidth: '440px' }}>
-              Configure classes, standard curriculum subjects, and teacher assignments.
+            <p style={{ margin: 0, color: '#A1A1AA', fontSize: '0.84rem', maxWidth: '460px' }}>
+              Set up your school classes and GES subjects here — or tap <strong>Auto-Setup GES</strong> to create everything in one click.
             </p>
 
             {/* Quick Action Pills */}

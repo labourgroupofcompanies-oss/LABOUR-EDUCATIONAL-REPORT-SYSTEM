@@ -185,21 +185,23 @@ const Header = ({ title, onMenuClick }) => {
             gap: 0.4rem !important;
             flex-shrink: 0 !important;
           }
-          .header-guide-btn {
+          .header-guide-btn,
+          .header-ai-btn {
             padding: 0.3rem 0.55rem !important;
             font-size: 0.72rem !important;
             gap: 4px !important;
           }
           .header-logout-btn {
-            width: 30px !important;
-            height: 30px !important;
+            display: none !important;
           }
         }
         @media (max-width: 420px) {
-          .header-guide-text {
+          .header-guide-text,
+          .header-ai-text {
             display: none !important;
           }
-          .header-guide-btn {
+          .header-guide-btn,
+          .header-ai-btn {
             width: 30px !important;
             height: 30px !important;
             border-radius: 50% !important;
@@ -350,6 +352,36 @@ const Header = ({ title, onMenuClick }) => {
           <i className="fas fa-circle" style={{ fontSize: '0.42rem', color: isOnline ? '#10B981' : '#F59E0B' }}></i>
           <span className="hide-mobile">{isOnline ? 'Online' : 'Offline'}</span>
         </div>
+
+        {/* AI Chat & Voice Assistant Trigger Button */}
+        {(isAdmin || user?.role === 'teacher') && !!user?.schoolId && (
+          <button
+            type="button"
+            className="header-ai-btn"
+            onClick={() => window.dispatchEvent(new CustomEvent('open-ai-copilot', { detail: { mode: 'chat' } }))}
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: '5px',
+              background: 'linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%)',
+              color: '#ffffff',
+              padding: '0.38rem 0.75rem',
+              borderRadius: '999px',
+              border: '1.5px solid rgba(37, 99, 235, 0.35)',
+              cursor: 'pointer',
+              fontSize: '0.75rem',
+              fontWeight: 800,
+              boxShadow: '0 2px 8px rgba(37, 99, 235, 0.25)',
+              transition: 'all 0.2s ease',
+              flexShrink: 0
+            }}
+            title="Open AI Chat & Voice Assistant"
+            aria-label="Open AI Chat and Voice Assistant"
+          >
+            <i className="fas fa-wand-magic-sparkles" style={{ fontSize: '0.76rem' }}></i>
+            <span className="header-ai-text">AI</span>
+          </button>
+        )}
 
         {/* Portal Workflow Guide Trigger Button */}
         <button

@@ -293,9 +293,21 @@ if (typeof window !== 'undefined') {
 
 // Global button click micro-interaction & processing animation processor
 if (typeof window !== 'undefined') {
+  // Inform new Service Workers that this client supports the interactive "Update Available" prompt
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.addEventListener('message', (event) => {
+      if (event.data && event.data.type === 'SW_CHECK_PROMPT_SUPPORT') {
+        event.ports?.[0]?.postMessage({ promptSupported: true });
+      }
+    });
+  }
+
   document.addEventListener('click', (e) => {
     const btn = e.target.closest('button, .btn');
-    if (btn && !btn.disabled && !btn.classList.contains('sidebar-link') && !btn.classList.contains('custom-alert-close')) {
+    const skipAutoSpinner = btn?.closest(
+      '.aic-panel, .aic-launcher-wrap, .pwa-update-banner'
+    );
+    if (btn && !btn.disabled && !skipAutoSpinner && !btn.classList.contains('sidebar-link') && !btn.classList.contains('custom-alert-close')) {
       const icon = btn.querySelector('i.fas, i.far, i.fa-solid, i.fa');
       btn.classList.add('btn-processing');
 

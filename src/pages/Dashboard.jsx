@@ -130,6 +130,9 @@ const Dashboard = () => {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [logoError, setLogoError] = useState(false);
   const [platformBroadcasts, setPlatformBroadcasts] = useState([]);
+  const [showAnalytics, setShowAnalytics] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth > 768 : true
+  );
 
   // Reactive active platform announcements for this role
   useEffect(() => {
@@ -506,7 +509,7 @@ const Dashboard = () => {
             <div>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                 <h1 style={{ margin: 0, fontSize: '1.3rem', fontWeight: 900, color: '#09090b', letterSpacing: '-0.02em' }}>
-                  {isAdmin ? 'School Overview' : 'Teacher Workspace'}
+                  {isAdmin ? 'Headteacher Home' : 'Teacher Workspace'}
                 </h1>
                 <span 
                   style={{
@@ -519,7 +522,7 @@ const Dashboard = () => {
                     border: '1px solid #E4E4E7'
                   }}
                 >
-                  {isAdmin ? 'Administration' : 'Faculty'}
+                  {isAdmin ? 'Headteacher' : 'Faculty'}
                 </span>
               </div>
               <div style={{ fontSize: '0.8rem', color: '#71717a', fontWeight: 500, marginTop: '2px' }}>
@@ -648,142 +651,410 @@ const Dashboard = () => {
         {/* Dynamic Portal Dashboards */}
         {isAdmin ? (
           /* ==========================================
-             SUPER ADMIN DASHBOARD VIEW
+             GUIDED MOBILE-FIRST HEADTEACHER HOME
              ========================================== */
-          <>
-            {/* Quick Start Onboarding (Auto-hides or minimizes when setup is 100%) */}
-            {((classCount || 0) === 0 || (subjectCount || 0) === 0 || (teacherCount || 0) === 0 || (totalLearnerCount || 0) === 0) && (
-              <div className="card" style={{ marginBottom: '1.25rem', padding: '1rem 1.25rem', background: '#FFFFFF', border: '1px solid #E4E4E7', borderRadius: '16px', boxShadow: '0 2px 8px rgba(0,0,0,0.04)' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem', flexWrap: 'wrap', gap: '8px' }}>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <span style={{ width: '24px', height: '24px', borderRadius: '6px', background: '#EFF6FF', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '0.75rem', fontWeight: 800 }}>
-                      <i className="fas fa-flag-checkered"></i>
-                    </span>
-                    <span style={{ fontWeight: 800, fontSize: '0.92rem', color: '#09090b' }}>Quick Setup</span>
-                    <span style={{ fontSize: '0.75rem', color: '#71717a', fontWeight: 600 }}>
-                      ({[classCount > 0, subjectCount > 0, teacherCount > 0, totalLearnerCount > 0].filter(Boolean).length}/4 Done)
-                    </span>
-                  </div>
-                  <button 
-                    onClick={() => navigate('/setup')} 
-                    style={{ background: 'none', border: 'none', padding: 0, fontSize: '0.78rem', color: '#2563eb', fontWeight: 700, cursor: 'pointer' }}
-                  >
-                    Open Setup Wizard &rarr;
-                  </button>
-                </div>
+          (() => {
+            const setupSteps = [
+              {
+                key: 'classes',
+                label: '1. Classes',
+                done: (classCount || 0) > 0,
+                link: '/setup',
+                icon: 'fa-school',
+                ctaTitle: 'Set up your school classes',
+                ctaSub: 'Use 1-click GES Auto-Setup to create KG 1 to JHS 3 in seconds.',
+                ctaBtn: 'Set Up Classes'
+              },
+              {
+                key: 'subjects',
+                label: '2. Subjects',
+                done: (subjectCount || 0) > 0,
+                link: '/setup',
+                icon: 'fa-book',
+                ctaTitle: 'Add your school subjects',
+                ctaSub: 'Load standard GES subjects and assign them to your classes.',
+                ctaBtn: 'Add Subjects'
+              },
+              {
+                key: 'teachers',
+                label: '3. Teachers',
+                done: (teacherCount || 0) > 0,
+                link: '/teachers',
+                icon: 'fa-chalkboard-user',
+                ctaTitle: 'Add your teachers',
+                ctaSub: 'Create teacher logins so they can enter scores on their phones.',
+                ctaBtn: 'Add Teachers'
+              },
+              {
+                key: 'learners',
+                label: '4. Learners',
+                done: (totalLearnerCount || 0) > 0,
+                link: '/learners',
+                icon: 'fa-user-graduate',
+                ctaTitle: 'Register your learners',
+                ctaSub: 'Add students one by one or upload a whole class from Excel.',
+                ctaBtn: 'Register Learners'
+              }
+            ];
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: '8px' }}>
-                  {[
-                    { step: '1. Classes', done: (classCount || 0) > 0, link: '/setup', icon: 'fa-school' },
-                    { step: '2. Subjects', done: (subjectCount || 0) > 0, link: '/setup', icon: 'fa-book' },
-                    { step: '3. Teachers', done: (teacherCount || 0) > 0, link: '/teachers', icon: 'fa-chalkboard-user' },
-                    { step: '4. Learners', done: (totalLearnerCount || 0) > 0, link: '/learners', icon: 'fa-user-graduate' }
-                  ].map(s => (
-                    <div
-                      key={s.step}
-                      onClick={() => navigate(s.link)}
-                      style={{
-                        display: 'flex',
+            const completedSetupCount = setupSteps.filter(s => s.done).length;
+            const nextSetupStep = setupSteps.find(s => !s.done);
+            const isSetupComplete = !nextSetupStep;
+
+            // Compute current-term score collection progress across classes
+            const activeTerm = currentSchool?.currentTerm;
+            const activeYear = currentSchool?.currentAcademicYear;
+            const termScores = (allScores || []).filter(sc => {
+              const termMatch = !activeTerm || !sc.term || sc.term === activeTerm;
+              const yearMatch = !activeYear || !sc.academicYear || sc.academicYear === activeYear;
+              return termMatch && yearMatch;
+            });
+            const scoredClassIds = new Set(termScores.map(sc => String(sc.classId)));
+            const totalClassesNum = (allClasses || []).length;
+            const classesWithScoresCount = (allClasses || []).filter(c =>
+              scoredClassIds.has(String(c.id)) || (c.supabaseId && scoredClassIds.has(String(c.supabaseId)))
+            ).length;
+            const scoreProgressPct = totalClassesNum > 0
+              ? Math.round((classesWithScoresCount / totalClassesNum) * 100)
+              : 0;
+            const allClassesHaveScores = totalClassesNum > 0 && classesWithScoresCount >= totalClassesNum;
+
+            return (
+              <>
+                {/* 1. GUIDED "YOUR NEXT STEP" CARD */}
+                {!isSetupComplete ? (
+                  <div
+                    className="card"
+                    style={{
+                      marginBottom: '1.25rem',
+                      padding: '1.25rem',
+                      background: 'linear-gradient(135deg, #09090b 0%, #18181b 100%)',
+                      color: '#FFFFFF',
+                      border: '1px solid #27272a',
+                      borderRadius: '18px',
+                      boxShadow: '0 8px 24px rgba(9, 9, 11, 0.14)'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '0.75rem', flexWrap: 'wrap' }}>
+                      <span style={{
+                        display: 'inline-flex',
                         alignItems: 'center',
-                        justifyContent: 'space-between',
-                        padding: '0.6rem 0.85rem',
-                        borderRadius: '10px',
-                        background: s.done ? '#F0FDF4' : '#FAFAFA',
-                        border: `1px solid ${s.done ? '#BBF7D0' : '#E4E4E7'}`,
+                        gap: '6px',
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.05em',
+                        background: 'rgba(37, 99, 235, 0.25)',
+                        color: '#93c5fd',
+                        padding: '0.22rem 0.65rem',
+                        borderRadius: '999px'
+                      }}>
+                        <i className="fas fa-compass"></i>
+                        Your Next Step ({completedSetupCount}/4 Done)
+                      </span>
+                    </div>
+
+                    <h2 style={{ margin: '0 0 0.35rem 0', fontSize: '1.2rem', fontWeight: 800, color: '#FFFFFF' }}>
+                      {nextSetupStep.ctaTitle}
+                    </h2>
+                    <p style={{ margin: '0 0 1rem 0', fontSize: '0.86rem', color: 'rgba(255,255,255,0.75)', lineHeight: 1.45 }}>
+                      {nextSetupStep.ctaSub}
+                    </p>
+
+                    <button
+                      type="button"
+                      onClick={() => navigate(nextSetupStep.link)}
+                      style={{
+                        width: '100%',
+                        maxWidth: '320px',
+                        padding: '0.8rem 1.25rem',
+                        borderRadius: '12px',
+                        background: '#2563eb',
+                        color: '#FFFFFF',
+                        border: 'none',
+                        fontWeight: 800,
+                        fontSize: '0.92rem',
                         cursor: 'pointer',
-                        transition: 'all 0.15s'
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: '8px',
+                        boxShadow: '0 4px 14px rgba(37, 99, 235, 0.4)',
+                        marginBottom: '1rem',
+                        fontFamily: 'inherit'
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                        <i className={`fas ${s.icon}`} style={{ fontSize: '0.8rem', color: s.done ? '#16A34A' : '#A1A1AA' }}></i>
-                        <span style={{ fontSize: '0.82rem', fontWeight: 700, color: s.done ? '#15803D' : '#18181B' }}>{s.step}</span>
-                      </div>
-                      <i className={`fas ${s.done ? 'fa-check-circle' : 'fa-circle-plus'}`} style={{ fontSize: '0.85rem', color: s.done ? '#16A34A' : '#2563eb' }}></i>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                      <span>{nextSetupStep.ctaBtn}</span>
+                      <i className="fas fa-arrow-right"></i>
+                    </button>
 
-            {/* Balanced Human Metric Cards Grid: Prominent Primary + 3 Compact Counterparts */}
-            <div 
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
-                gap: '1rem',
-                marginBottom: '1.75rem',
-                alignItems: 'stretch'
-              }}
-            >
-              <StatCard 
-                icon="fa-user-graduate" 
-                value={totalLearnerCount ?? '—'} 
-                label="Enrolled Learners" 
-                onClick={() => navigate('/learners')} 
-                isPrimary={true}
-              />
-              <StatCard 
-                icon="fa-chalkboard-user" 
-                value={teacherCount ?? '—'} 
-                label="Teaching Staff" 
-                onClick={() => navigate('/teachers')} 
-              />
-              <StatCard 
-                icon="fa-book" 
-                value={subjectCount ?? '—'} 
-                label="Active Subjects" 
-                onClick={() => navigate('/setup')} 
-              />
-              <StatCard 
-                icon="fa-school" 
-                value={classCount ?? '—'} 
-                label="School Classes" 
-                onClick={() => navigate('/setup')} 
-              />
-            </div>
-
-            {/* Quick Actions (Admin) */}
-            <div className="card" style={{ marginBottom: '1.5rem' }}>
-              <h3 style={{ marginBottom: '1.25rem', fontSize: '1.05rem', fontWeight: 800, color: '#09090b' }}>Quick Actions</h3>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '0.85rem' }}>
-                {[
-                  { icon: 'fa-user-plus', label: 'Register Learner', sub: 'Add a new learner to the system', link: '/learners', color: '#2563eb' },
-                  { icon: 'fa-chalkboard-user', label: 'Assign Teacher', sub: 'Set subject & class assignments', link: '/setup', color: '#10B981' },
-                  { icon: 'fa-stethoscope', label: 'Score Sync Diagnostic', sub: 'Check which teacher scores reached the cloud', link: '/score-diagnostic', color: '#F59E0B' },
-                  { icon: 'fa-cog', label: 'School Settings', sub: 'Configure CA weightage and grading scale', link: '/settings', color: '#09090b' },
-                  { icon: 'fa-share-nodes', label: copied ? 'Link Copied!' : 'Share Portal Link', sub: 'Copy WhatsApp invitation text for parents', onClick: handleShareInvite, color: '#2563eb' },
-                  { icon: 'fa-file-invoice-dollar', label: 'School Financials', sub: 'Manage learner fee payments & billings', link: '/financials', color: '#2563eb' }
-                ].map((action) => (
-                  <div key={action.label} 
-                    onClick={() => action.link ? navigate(action.link) : action.onClick && action.onClick()}
-                    style={{ display: 'flex', alignItems: 'center', gap: '0.85rem', padding: '0.85rem', borderRadius: 'var(--radius-md)', border: '1px solid var(--border)', transition: 'var(--transition)', background: 'var(--surface)', cursor: 'pointer' }}
-                    onMouseEnter={e => { e.currentTarget.style.borderColor = action.color; e.currentTarget.style.background = `${action.color}08`; }}
-                    onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.background = 'var(--surface)'; }}
-                  >
-                    <div style={{ width: '40px', height: '40px', minWidth: '40px', borderRadius: 'var(--radius-md)', background: `${action.color}15`, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <i className={`fas ${copied && !action.link ? 'fa-check' : action.icon}`} style={{ color: copied && !action.link ? '#10B981' : action.color }}></i>
+                    {/* 4-Step Progress Checklist */}
+                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(135px, 1fr))', gap: '8px' }}>
+                      {setupSteps.map(s => (
+                        <button
+                          key={s.key}
+                          type="button"
+                          onClick={() => navigate(s.link)}
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            padding: '0.6rem 0.8rem',
+                            borderRadius: '10px',
+                            background: s.done ? 'rgba(16, 185, 129, 0.16)' : 'rgba(255, 255, 255, 0.07)',
+                            border: `1px solid ${s.done ? 'rgba(16, 185, 129, 0.4)' : 'rgba(255, 255, 255, 0.12)'}`,
+                            cursor: 'pointer',
+                            color: '#FFFFFF',
+                            fontFamily: 'inherit'
+                          }}
+                        >
+                          <span style={{ fontSize: '0.8rem', fontWeight: 700, color: s.done ? '#86efac' : '#FFFFFF' }}>{s.label}</span>
+                          <i className={`fas ${s.done ? 'fa-check-circle' : 'fa-chevron-right'}`} style={{ fontSize: '0.78rem', color: s.done ? '#10B981' : 'rgba(255,255,255,0.5)' }}></i>
+                        </button>
+                      ))}
                     </div>
-                    <div style={{ flex: 1 }}>
-                      <div style={{ fontWeight: 700, fontSize: '0.9rem', color: 'var(--text)' }}>{action.label}</div>
-                      <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)' }}>{action.sub}</div>
-                    </div>
-                    <i className="fas fa-chevron-right" style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: '0.75rem' }}></i>
                   </div>
-                ))}
-              </div>
-            </div>
+                ) : (
+                  <div
+                    className="card"
+                    style={{
+                      marginBottom: '1.25rem',
+                      padding: '1.25rem',
+                      background: allClassesHaveScores
+                        ? 'linear-gradient(135deg, #064e3b 0%, #065f46 100%)'
+                        : 'linear-gradient(135deg, #09090b 0%, #18181b 100%)',
+                      color: '#FFFFFF',
+                      border: `1px solid ${allClassesHaveScores ? '#047857' : '#27272a'}`,
+                      borderRadius: '18px',
+                      boxShadow: '0 8px 24px rgba(9, 9, 11, 0.12)'
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', marginBottom: '0.5rem', flexWrap: 'wrap' }}>
+                      <span style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: '6px',
+                        fontSize: '0.72rem',
+                        fontWeight: 800,
+                        textTransform: 'uppercase',
+                        letterSpacing: '0.05em',
+                        background: allClassesHaveScores ? 'rgba(255,255,255,0.16)' : 'rgba(37, 99, 235, 0.25)',
+                        color: allClassesHaveScores ? '#a7f3d0' : '#93c5fd',
+                        padding: '0.22rem 0.65rem',
+                        borderRadius: '999px'
+                      }}>
+                        <i className={`fas ${allClassesHaveScores ? 'fa-check-circle' : 'fa-clipboard-check'}`}></i>
+                        {allClassesHaveScores ? 'Ready for Report Cards' : 'Term Score Progress'}
+                      </span>
+                      <span style={{ fontSize: '0.78rem', fontWeight: 700, color: 'rgba(255,255,255,0.8)' }}>
+                        {classesWithScoresCount} of {totalClassesNum} classes have scores
+                      </span>
+                    </div>
 
-            {/* Performance Analytics System for Super Admins */}
-            <AdminAnalytics
-              scores={allScores}
-              learners={allLearners}
-              classes={allClasses}
-              subjects={allSubjects}
-              settings={settings}
-              currentTerm={currentSchool?.currentTerm}
-              currentAcademicYear={currentSchool?.currentAcademicYear}
-            />
-          </>
+                    <h2 style={{ margin: '0 0 0.35rem 0', fontSize: '1.18rem', fontWeight: 800, color: '#FFFFFF' }}>
+                      {allClassesHaveScores
+                        ? 'All classes have scores — ready to print reports!'
+                        : classesWithScoresCount === 0
+                          ? 'Waiting for teachers to enter scores'
+                          : `${totalClassesNum - classesWithScoresCount} class${totalClassesNum - classesWithScoresCount === 1 ? '' : 'es'} still need scores`}
+                    </h2>
+                    <p style={{ margin: '0 0 0.85rem 0', fontSize: '0.84rem', color: 'rgba(255,255,255,0.75)', lineHeight: 1.45 }}>
+                      {allClassesHaveScores
+                        ? 'Preview your terminal report cards, add headteacher remarks, and release them to parents.'
+                        : 'Tap Check Scores to see which teachers have submitted marks and who is remaining.'}
+                    </p>
+
+                    {/* Progress Bar */}
+                    <div style={{ width: '100%', height: '8px', background: 'rgba(255,255,255,0.14)', borderRadius: '999px', overflow: 'hidden', marginBottom: '1rem' }}>
+                      <div style={{
+                        width: `${scoreProgressPct}%`,
+                        height: '100%',
+                        background: allClassesHaveScores ? '#34d399' : '#3b82f6',
+                        borderRadius: '999px',
+                        transition: 'width 0.4s ease'
+                      }} />
+                    </div>
+
+                    <div style={{ display: 'flex', gap: '0.65rem', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={() => navigate(allClassesHaveScores ? '/reports' : '/all-scores')}
+                        style={{
+                          flex: '1 1 180px',
+                          padding: '0.78rem 1.15rem',
+                          borderRadius: '12px',
+                          background: allClassesHaveScores ? '#FFFFFF' : '#2563eb',
+                          color: allClassesHaveScores ? '#064e3b' : '#FFFFFF',
+                          border: 'none',
+                          fontWeight: 800,
+                          fontSize: '0.9rem',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '8px',
+                          fontFamily: 'inherit'
+                        }}
+                      >
+                        <i className={`fas ${allClassesHaveScores ? 'fa-file-invoice' : 'fa-list-check'}`}></i>
+                        <span>{allClassesHaveScores ? 'Print & Release Reports' : 'Check Teacher Scores'}</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => navigate(allClassesHaveScores ? '/all-scores' : '/reports')}
+                        style={{
+                          flex: '1 1 160px',
+                          padding: '0.78rem 1.15rem',
+                          borderRadius: '12px',
+                          background: 'rgba(255,255,255,0.1)',
+                          color: '#FFFFFF',
+                          border: '1px solid rgba(255,255,255,0.2)',
+                          fontWeight: 700,
+                          fontSize: '0.88rem',
+                          cursor: 'pointer',
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          gap: '8px',
+                          fontFamily: 'inherit'
+                        }}
+                      >
+                        <i className={`fas ${allClassesHaveScores ? 'fa-list-check' : 'fa-file-invoice'}`}></i>
+                        <span>{allClassesHaveScores ? 'Check Scores' : 'Preview Report Cards'}</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* 2. 4 BIG EVERYDAY ACTION TILES (Thumb-friendly 2x2 on phones) */}
+                <div className="card" style={{ marginBottom: '1.25rem', padding: '1.15rem' }}>
+                  <h3 style={{ marginBottom: '0.9rem', fontSize: '0.98rem', fontWeight: 800, color: '#09090b' }}>
+                    What would you like to do?
+                  </h3>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))', gap: '0.75rem' }}>
+                    {[
+                      { icon: 'fa-user-plus', label: 'Register Learner', sub: 'Add students or upload Excel', link: '/learners', color: '#2563eb' },
+                      { icon: 'fa-chalkboard-user', label: 'Manage Teachers', sub: 'Add staff & assign classes', link: '/teachers', color: '#10B981' },
+                      { icon: 'fa-file-invoice', label: 'Print Report Cards', sub: 'Preview, sign & send to parents', link: '/reports', color: '#09090b' },
+                      { icon: 'fa-share-nodes', label: copied ? 'Invite Copied!' : 'Invite Parents', sub: 'Copy WhatsApp parent link', onClick: handleShareInvite, color: '#7c3aed' }
+                    ].map((action) => (
+                      <button
+                        key={action.label}
+                        type="button"
+                        onClick={() => action.link ? navigate(action.link) : action.onClick && action.onClick()}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: '0.85rem',
+                          padding: '0.9rem',
+                          borderRadius: '12px',
+                          border: '1px solid var(--border)',
+                          transition: 'var(--transition)',
+                          background: 'var(--surface)',
+                          cursor: 'pointer',
+                          textAlign: 'left',
+                          width: '100%',
+                          fontFamily: 'inherit'
+                        }}
+                        onMouseEnter={e => { e.currentTarget.style.borderColor = action.color; e.currentTarget.style.background = `${action.color}08`; }}
+                        onMouseLeave={e => { e.currentTarget.style.borderColor = 'var(--border)'; e.currentTarget.style.background = 'var(--surface)'; }}
+                      >
+                        <div style={{ width: '44px', height: '44px', minWidth: '44px', borderRadius: '12px', background: `${action.color}15`, display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+                          <i className={`fas ${copied && !action.link ? 'fa-check' : action.icon}`} style={{ fontSize: '1.05rem', color: copied && !action.link ? '#10B981' : action.color }}></i>
+                        </div>
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ fontWeight: 800, fontSize: '0.92rem', color: 'var(--text)' }}>{action.label}</div>
+                          <div style={{ fontSize: '0.75rem', color: 'var(--text-muted)', marginTop: '2px' }}>{action.sub}</div>
+                        </div>
+                        <i className="fas fa-chevron-right" style={{ marginLeft: 'auto', color: 'var(--text-muted)', fontSize: '0.75rem', flexShrink: 0 }}></i>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* 3. COMPACT 2x2 SCHOOL SUMMARY NUMBERS */}
+                <div
+                  style={{
+                    display: 'grid',
+                    gridTemplateColumns: 'repeat(auto-fit, minmax(145px, 1fr))',
+                    gap: '0.75rem',
+                    marginBottom: '1.25rem',
+                    alignItems: 'stretch'
+                  }}
+                >
+                  <StatCard
+                    icon="fa-user-graduate"
+                    value={totalLearnerCount ?? '—'}
+                    label="Learners"
+                    onClick={() => navigate('/learners')}
+                    isPrimary={true}
+                  />
+                  <StatCard
+                    icon="fa-chalkboard-user"
+                    value={teacherCount ?? '—'}
+                    label="Teachers"
+                    onClick={() => navigate('/teachers')}
+                  />
+                  <StatCard
+                    icon="fa-school"
+                    value={classCount ?? '—'}
+                    label="Classes"
+                    onClick={() => navigate('/setup')}
+                  />
+                  <StatCard
+                    icon="fa-book"
+                    value={subjectCount ?? '—'}
+                    label="Subjects"
+                    onClick={() => navigate('/setup')}
+                  />
+                </div>
+
+                {/* 4. COLLAPSIBLE SCHOOL PERFORMANCE ANALYTICS (Calm on mobile, open on desktop) */}
+                <div style={{ marginBottom: '1.5rem' }}>
+                  <button
+                    type="button"
+                    onClick={() => setShowAnalytics(prev => !prev)}
+                    style={{
+                      width: '100%',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      padding: '0.85rem 1.1rem',
+                      borderRadius: '14px',
+                      background: '#FFFFFF',
+                      border: '1px solid #E4E4E7',
+                      cursor: 'pointer',
+                      fontFamily: 'inherit',
+                      marginBottom: showAnalytics ? '1rem' : 0,
+                      boxShadow: '0 1px 2px rgba(0,0,0,0.02)'
+                    }}
+                  >
+                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px', fontWeight: 800, fontSize: '0.92rem', color: '#09090b' }}>
+                      <i className="fas fa-chart-bar" style={{ color: '#2563eb' }}></i>
+                      <span>School Performance Charts</span>
+                    </span>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '0.78rem', fontWeight: 700, color: '#52525B' }}>
+                      <span>{showAnalytics ? 'Hide' : 'Show'}</span>
+                      <i className={`fas fa-chevron-${showAnalytics ? 'up' : 'down'}`}></i>
+                    </span>
+                  </button>
+
+                  {showAnalytics && (
+                    <AdminAnalytics
+                      scores={allScores}
+                      learners={allLearners}
+                      classes={allClasses}
+                      subjects={allSubjects}
+                      settings={settings}
+                      currentTerm={currentSchool?.currentTerm}
+                      currentAcademicYear={currentSchool?.currentAcademicYear}
+                    />
+                  )}
+                </div>
+              </>
+            );
+          })()
         ) : (
           /* ==========================================
              TEACHER PORTAL DASHBOARD VIEW

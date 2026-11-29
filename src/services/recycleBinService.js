@@ -254,7 +254,11 @@ class RecycleBinService {
                 remarks: s.remarks || '',
                 is_submitted: s.isSubmitted ?? true
               }));
-              await supabase.from('report_scores').insert(cloudScores).catch(console.warn);
+              try {
+                await supabase.from('report_scores').insert(cloudScores);
+              } catch (scErr) {
+                console.warn(scErr);
+              }
             }
 
             // Restore summaries
@@ -275,7 +279,11 @@ class RecycleBinService {
                 promotion_status: sm.promotionStatus || sm.promotion_status || null,
                 is_released: sm.isReleased ?? false
               }));
-              await supabase.from('report_summaries').insert(cloudSummaries).catch(console.warn);
+              try {
+                await supabase.from('report_summaries').insert(cloudSummaries);
+              } catch (smErr) {
+                console.warn(smErr);
+              }
             }
           }
         } else {

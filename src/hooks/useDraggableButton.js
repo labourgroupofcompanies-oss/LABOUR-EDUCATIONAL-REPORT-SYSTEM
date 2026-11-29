@@ -1,11 +1,12 @@
 /**
  * useDraggableButton.js
  * ─────────────────────────────────────────────────────────────────────────────
- * Smooth Draggable Floating Button Hook
+ * Smooth Draggable Floating Button Hook (All-Screen Safe)
  *
- * Enables free dragging of floating launcher buttons on both desktop (mouse)
- * and mobile (touch) screens, preventing accidental button clicks on drag,
- * clamping within viewport edges, and persisting custom placement in localStorage.
+ * Enables free dragging of floating launcher buttons on desktop (mouse),
+ * tablets, and mobile phones (touch), preventing accidental clicks on drag,
+ * keeping clear of mobile bottom navigation bars & safe areas, and persisting
+ * custom placement accurately in localStorage.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
@@ -13,6 +14,7 @@ import { useState, useRef, useEffect, useCallback } from 'react';
 
 export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
   const buttonRef = useRef(null);
+  const latestPosRef = useRef(null);
   const dragInfoRef = useRef({
     isDragging: false,
     hasMoved: false,
@@ -22,6 +24,28 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
     initialTop: 0
   });
 
+  // Clamp position to viewport bounds & mobile bottom-nav safe zone
+  const clampCoordinates = useCallback((x, y) => {
+    if (typeof window === 'undefined') return { x, y };
+    const btn = buttonRef.current;
+    const width = btn ? btn.offsetWidth || 54 : 54;
+    const height = btn ? btn.offsetHeight || 54 : 54;
+    const isMobile = window.innerWidth <= 768;
+    const sidePadding = isMobile ? 10 : 14;
+    const topPadding = isMobile ? 64 : 14;
+    const bottomPadding = isMobile ? 82 : 16; // Keep above MobileNavBar on phones
+
+    const minX = sidePadding;
+    const maxX = Math.max(minX, window.innerWidth - width - sidePadding);
+    const minY = topPadding;
+    const maxY = Math.max(minY, window.innerHeight - height - bottomPadding);
+
+    return {
+      x: Math.round(Math.min(Math.max(x, minX), maxX)),
+      y: Math.round(Math.min(Math.max(y, minY), maxY))
+    };
+  }, []);
+
   // Load saved coordinates if available
   const [position, setPosition] = useState(() => {
     try {
@@ -30,6 +54,7 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
       if (saved) {
         const parsed = JSON.parse(saved);
         if (typeof parsed.x === 'number' && typeof parsed.y === 'number') {
+          latestPosRef.current = parsed;
           return parsed;
         }
       }
@@ -39,38 +64,26 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
 
   const [isActivelyDragging, setIsActivelyDragging] = useState(false);
 
-  // Clamp position to viewport bounds
-  const clampCoordinates = useCallback((x, y) => {
-    const btn = buttonRef.current;
-    const width = btn ? btn.offsetWidth : 54;
-    const height = btn ? btn.offsetHeight : 54;
-    const padding = 12;
-
-    const minX = padding;
-    const maxX = Math.max(minX, window.innerWidth - width - padding);
-    const minY = padding;
-    const maxY = Math.max(minY, window.innerHeight - height - padding);
-
-    return {
-      x: Math.min(Math.max(x, minX), maxX),
-      y: Math.min(Math.max(y, minY), maxY)
-    };
-  }, []);
-
-  // Re-clamp position on window resize
+  // Re-clamp saved position on mount and window resize / orientation change
   useEffect(() => {
-    const handleResize = () => {
+    const reclamp = () => {
       setPosition(prev => {
         if (!prev) return null;
-        return clampCoordinates(prev.x, prev.y);
+        const next = clampCoordinates(prev.x, prev.y);
+        latestPosRef.current = next;
+        return next;
       });
     };
 
-    window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    reclamp();
+    window.addEventListener('resize', reclamp);
+    window.addEventListener('orientationchange', reclamp);
+    return () => {
+      window.removeEventListener('resize', reclamp);
+      window.removeEventListener('orientationchange', reclamp);
+    };
   }, [clampCoordinates]);
 
-  // Pointer Down (Mouse or Touch)
   const startDrag = useCallback((clientX, clientY) => {
     const btn = buttonRef.current;
     if (!btn) return;
@@ -86,7 +99,6 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
     };
   }, []);
 
-  // Pointer Move (Mouse or Touch)
   const onMove = useCallback((clientX, clientY) => {
     const info = dragInfoRef.current;
     if (!info.isDragging) return;
@@ -95,48 +107,40 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
     const dy = clientY - info.startY;
     const distance = Math.hypot(dx, dy);
 
-    // If moved more than 6 pixels, enter drag state
     if (!info.hasMoved && distance > 6) {
       info.hasMoved = true;
       setIsActivelyDragging(true);
     }
 
     if (info.hasMoved) {
-      const newX = info.initialLeft + dx;
-      const newY = info.initialTop + dy;
-      const clamped = clampCoordinates(newX, newY);
+      const clamped = clampCoordinates(info.initialLeft + dx, info.initialTop + dy);
+      latestPosRef.current = clamped;
       setPosition(clamped);
     }
   }, [clampCoordinates]);
 
-  // Pointer Up / End
   const endDrag = useCallback(() => {
     const info = dragInfoRef.current;
     if (!info.isDragging) return;
 
-    if (info.hasMoved && position) {
+    if (info.hasMoved && latestPosRef.current) {
       try {
-        localStorage.setItem(storageKey, JSON.stringify(position));
+        localStorage.setItem(storageKey, JSON.stringify(latestPosRef.current));
       } catch (_) {}
     }
 
     info.isDragging = false;
-    // Keep isActivelyDragging slightly to prevent immediate onClick firing
     setTimeout(() => {
       setIsActivelyDragging(false);
       info.hasMoved = false;
-    }, 50);
-  }, [position, storageKey]);
+    }, 60);
+  }, [storageKey]);
 
-  // Mouse Listeners
   const handleMouseDown = useCallback((e) => {
-    if (e.button !== 0) return; // Only primary mouse button
+    if (e.button !== 0) return;
     startDrag(e.clientX, e.clientY);
 
-    const handleMouseMove = (moveEvt) => {
-      onMove(moveEvt.clientX, moveEvt.clientY);
-    };
-
+    const handleMouseMove = (moveEvt) => onMove(moveEvt.clientX, moveEvt.clientY);
     const handleMouseUp = () => {
       endDrag();
       window.removeEventListener('mousemove', handleMouseMove);
@@ -147,7 +151,6 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
     window.addEventListener('mouseup', handleMouseUp);
   }, [startDrag, onMove, endDrag]);
 
-  // Touch Listeners
   const handleTouchStart = useCallback((e) => {
     if (!e.touches || e.touches.length === 0) return;
     const touch = e.touches[0];
@@ -163,13 +166,14 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
       endDrag();
       window.removeEventListener('touchmove', handleTouchMove);
       window.removeEventListener('touchend', handleTouchEnd);
+      window.removeEventListener('touchcancel', handleTouchEnd);
     };
 
     window.addEventListener('touchmove', handleTouchMove, { passive: true });
     window.addEventListener('touchend', handleTouchEnd);
+    window.addEventListener('touchcancel', handleTouchEnd);
   }, [startDrag, onMove, endDrag]);
 
-  // Check if click should be prevented because user was dragging
   const preventClickIfDragged = useCallback((e) => {
     if (dragInfoRef.current.hasMoved || isActivelyDragging) {
       e.preventDefault();
@@ -179,11 +183,11 @@ export const useDraggableButton = (storageKey = 'copilot_button_pos') => {
     return false;
   }, [isActivelyDragging]);
 
-  // Reset to default corner placement
   const resetPosition = useCallback(() => {
     try {
       localStorage.removeItem(storageKey);
     } catch (_) {}
+    latestPosRef.current = null;
     setPosition(null);
   }, [storageKey]);
 

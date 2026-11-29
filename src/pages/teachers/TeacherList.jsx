@@ -480,51 +480,95 @@ const TeacherList = () => {
   return (
     <Layout title="Teacher Management">
       <style>{`
-        .teacher-action-btn {
-          width: 32px;
-          height: 32px;
-          border-radius: 8px;
+        .teacher-pill-btn {
+          height: 36px;
+          padding: 0 0.78rem;
+          border-radius: 9px;
           border: 1px solid #E4E4E7;
           background: #FFFFFF;
           color: #09090B;
           display: inline-flex;
           align-items: center;
           justify-content: center;
-          cursor: pointer;
-          transition: all 0.15s ease;
-          font-size: 0.85rem;
-          padding: 0;
-        }
-        .teacher-action-btn:hover {
-          background: #F4F4F5;
-          border-color: #D4D4D8;
-        }
-        .teacher-action-btn.delete {
-          color: #71717A;
-        }
-        .teacher-action-btn.delete:hover {
-          color: #09090B;
-          background: #F4F4F5;
-          border-color: #D4D4D8;
-        }
-        .btn-register-teacher {
-          height: 38px;
-          padding: 0 1rem;
-          border-radius: 8px;
-          background: #09090B;
-          color: #FFFFFF;
-          border: 1px solid #09090B;
-          font-weight: 600;
-          font-size: 0.82rem;
-          display: inline-flex;
-          align-items: center;
           gap: 6px;
           cursor: pointer;
-          transition: background 0.15s;
+          transition: all 0.15s ease;
+          font-size: 0.78rem;
+          font-weight: 700;
+          font-family: inherit;
+          white-space: nowrap;
+        }
+        .teacher-pill-btn:hover {
+          background: #F4F4F5;
+          border-color: #09090B;
+        }
+        .teacher-pill-btn.assign {
+          background: #EFF6FF;
+          border-color: #BFDBFE;
+          color: #1D4ED8;
+        }
+        .teacher-pill-btn.assign:hover {
+          background: #DBEAFE;
+          border-color: #2563EB;
+        }
+        .teacher-pill-btn.whatsapp {
+          background: #F0FDF4;
+          border-color: #BBF7D0;
+          color: #15803D;
+        }
+        .teacher-pill-btn.whatsapp:hover {
+          background: #DCFCE7;
+          border-color: #16A34A;
+        }
+        .teacher-pill-btn.delete {
+          width: 36px;
+          padding: 0;
+          color: #71717A;
+        }
+        .teacher-pill-btn.delete:hover {
+          color: #DC2626;
+          background: #FEF2F2;
+          border-color: #FECACA;
+        }
+        .btn-register-teacher {
+          height: 42px;
+          padding: 0 1.15rem;
+          border-radius: 10px;
+          background: #2563EB;
+          color: #FFFFFF;
+          border: none;
+          font-weight: 800;
+          font-size: 0.86rem;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          gap: 8px;
+          cursor: pointer;
+          transition: all 0.15s ease;
+          box-shadow: 0 4px 12px rgba(37, 99, 235, 0.25);
+          font-family: inherit;
         }
         .btn-register-teacher:hover {
-          background: #27272A;
-          border-color: #27272A;
+          background: #1D4ED8;
+        }
+        .teachers-desktop-table {
+          display: block;
+        }
+        .teachers-mobile-cards {
+          display: none;
+        }
+        @media (max-width: 900px) {
+          .teachers-desktop-table {
+            display: none;
+          }
+          .teachers-mobile-cards {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+            gap: 0.85rem;
+          }
+          .btn-register-teacher {
+            width: 100%;
+          }
         }
       `}</style>
 
@@ -533,8 +577,8 @@ const TeacherList = () => {
         <div style={{
           background: '#FFFFFF',
           border: '1px solid #E4E4E7',
-          borderRadius: '12px',
-          padding: '1rem 1.25rem',
+          borderRadius: '14px',
+          padding: '1.1rem 1.25rem',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -543,29 +587,46 @@ const TeacherList = () => {
           boxShadow: '0 1px 3px rgba(0,0,0,0.03)'
         }}>
           <div>
-            <div style={{ fontWeight: 700, color: '#09090B', fontSize: '1.05rem' }}>
+            <div style={{ fontWeight: 800, color: '#09090B', fontSize: '1.1rem' }}>
               Teachers Directory
             </div>
-            <div style={{ color: '#71717A', fontSize: '0.8rem', marginTop: '2px' }}>
-              {teachers?.length || 0} registered staff members &bull; Manage assignments and account activations
+            <div style={{ color: '#71717A', fontSize: '0.82rem', marginTop: '2px' }}>
+              {teachers?.length || 0} registered teacher{(teachers?.length || 0) === 1 ? '' : 's'} &bull; Add staff, assign classes, and share login links
             </div>
           </div>
 
           <button className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
-            <i className="fas fa-plus"></i>
+            <i className="fas fa-user-plus"></i>
             <span>Register Teacher</span>
           </button>
         </div>
 
-        {/* Teachers Table Card */}
-        <div className="card" data-tour="teachers-roster" style={{ padding: 0, overflow: 'hidden', background: '#FFFFFF', border: '1px solid #E4E4E7', borderRadius: '12px', boxShadow: '0 1px 3px rgba(0,0,0,0.03)' }}>
+        {/* Simple 3-Step Guide for Headteachers */}
+        <div style={{
+          background: '#EFF6FF',
+          border: '1px solid #BFDBFE',
+          borderRadius: '14px',
+          padding: '0.85rem 1.15rem',
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(210px, 1fr))',
+          gap: '0.65rem',
+          fontSize: '0.8rem',
+          color: '#1E3A8A'
+        }}>
+          <div><strong>Step 1:</strong> Tap <strong>Register Teacher</strong> to create their account.</div>
+          <div><strong>Step 2:</strong> Tap <strong>Assign Class</strong> to pick what they teach.</div>
+          <div><strong>Step 3:</strong> Tap <strong>Send Login</strong> to share their WhatsApp link.</div>
+        </div>
+
+        {/* Desktop Table View (> 900px) */}
+        <div className="card teachers-desktop-table" data-tour="teachers-roster" style={{ padding: 0, overflow: 'hidden', background: '#FFFFFF', border: '1px solid #E4E4E7', borderRadius: '14px', boxShadow: '0 1px 3px rgba(0,0,0,0.03)' }}>
           <div className="table-wrapper">
-            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', minWidth: '500px' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', minWidth: '600px' }}>
               <thead style={{ background: '#FAFAFA', color: '#71717A', fontSize: '0.72rem', textTransform: 'uppercase', letterSpacing: '0.04em', fontWeight: 700, borderBottom: '1px solid #E4E4E7' }}>
                 <tr>
                   <th style={{ padding: '0.85rem 1.25rem' }}>Staff ID</th>
-                  <th style={{ padding: '0.85rem 1.25rem' }}>Full Name</th>
-                  <th style={{ padding: '0.85rem 1.25rem' }} className="hide-mobile">Email</th>
+                  <th style={{ padding: '0.85rem 1.25rem' }}>Full Name &amp; Classes</th>
+                  <th style={{ padding: '0.85rem 1.25rem' }}>Email</th>
                   <th style={{ padding: '0.85rem 1.25rem', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
@@ -575,45 +636,52 @@ const TeacherList = () => {
                   return (
                     <tr key={teacher.id} style={{ borderBottom: '1px solid #F4F4F5' }}>
                       <td style={{ padding: '0.85rem 1.25rem' }}>
-                        <span style={{ fontFamily: 'monospace', fontWeight: 600, fontSize: '0.8rem', color: '#09090B', background: '#F4F4F5', padding: '2px 8px', borderRadius: '4px', border: '1px solid #E4E4E7' }}>
+                        <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '0.8rem', color: '#09090B', background: '#F4F4F5', padding: '3px 8px', borderRadius: '6px', border: '1px solid #E4E4E7' }}>
                           {teacher.staffId || '—'}
                         </span>
                       </td>
                       <td style={{ padding: '0.85rem 1.25rem' }}>
-                        <div style={{ fontWeight: 600, color: '#09090B' }}>{teacher.fullName}</div>
-                        <div style={{ fontSize: '0.75rem', color: '#71717A', marginTop: '1px' }}>
+                        <div style={{ fontWeight: 700, color: '#09090B' }}>{teacher.fullName}</div>
+                        <div style={{ fontSize: '0.75rem', marginTop: '3px' }}>
                           {teacherAssignCount === 0 ? (
-                            <span>No classes assigned</span>
+                            <span style={{ color: '#D97706', fontWeight: 700 }}>
+                              <i className="fas fa-exclamation-circle" style={{ marginRight: '4px' }}></i>
+                              No class assigned yet
+                            </span>
                           ) : (
-                            <span>{teacherAssignCount} assignment{teacherAssignCount > 1 ? 's' : ''}</span>
+                            <span style={{ color: '#059669', fontWeight: 700 }}>
+                              <i className="fas fa-check-circle" style={{ marginRight: '4px' }}></i>
+                              {teacherAssignCount} class/subject{teacherAssignCount > 1 ? 's' : ''} assigned
+                            </span>
                           )}
                         </div>
                       </td>
-                      <td style={{ padding: '0.85rem 1.25rem', color: '#52525B', fontSize: '0.82rem' }} className="hide-mobile">
+                      <td style={{ padding: '0.85rem 1.25rem', color: '#52525B', fontSize: '0.82rem' }}>
                         {teacher.email}
                       </td>
                       <td style={{ padding: '0.85rem 1.25rem', textAlign: 'right' }}>
-                        <div style={{ display: 'inline-flex', gap: '6px', alignItems: 'center', justifyContent: 'flex-end' }}>
-                          <button 
-                            className="teacher-action-btn" 
-                            title="Share Email & WhatsApp Activation Link"
-                            aria-label="Share Email & WhatsApp Activation Link"
+                        <div style={{ display: 'inline-flex', gap: '8px', alignItems: 'center', justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="teacher-pill-btn assign"
+                            onClick={() => handleOpenAssignModal(teacher)}
+                          >
+                            <i className="fas fa-chalkboard-user"></i>
+                            <span>Assign Class</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="teacher-pill-btn whatsapp"
                             onClick={() => setNewlyRegisteredTeacher(teacher)}
                           >
                             <i className="fab fa-whatsapp"></i>
+                            <span>Send Login</span>
                           </button>
-                          <button 
-                            className="teacher-action-btn" 
-                            title="Assign Classes and Subjects"
-                            aria-label="Assign Classes and Subjects"
-                            onClick={() => handleOpenAssignModal(teacher)}
-                          >
-                            <i className="fas fa-link"></i>
-                          </button>
-                          <button 
-                            className="teacher-action-btn delete" 
-                            title="Delete Teacher"
-                            aria-label="Delete Teacher"
+                          <button
+                            type="button"
+                            className="teacher-pill-btn delete"
+                            title="Remove Teacher"
+                            aria-label="Remove Teacher"
                             onClick={() => handleDeleteTeacher(teacher.id)}
                           >
                             <i className="fas fa-trash"></i>
@@ -624,14 +692,104 @@ const TeacherList = () => {
                   );
                 }) : (
                   <tr>
-                    <td colSpan="4" style={{ textAlign: 'center', padding: '2.5rem', color: '#71717A' }}>
-                      No teachers registered yet.
+                    <td colSpan="4" style={{ textAlign: 'center', padding: '2.75rem 1.5rem', color: '#71717A' }}>
+                      <div style={{ fontWeight: 700, color: '#09090B', marginBottom: '0.4rem' }}>No teachers registered yet</div>
+                      <div style={{ fontSize: '0.82rem', marginBottom: '1rem' }}>Add your first teacher so they can start entering student scores.</div>
+                      <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
+                        <i className="fas fa-user-plus"></i>
+                        <span>Register Your First Teacher</span>
+                      </button>
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+        </div>
+
+        {/* Phone & Tablet Card View (<= 900px) */}
+        <div className="teachers-mobile-cards" data-tour="teachers-roster-mobile">
+          {teachers?.length > 0 ? teachers.map((teacher) => {
+            const teacherAssignCount = allAssignments?.filter(a => a.teacherId === teacher.id).length || 0;
+            return (
+              <div
+                key={teacher.id}
+                style={{
+                  background: '#FFFFFF',
+                  border: '1px solid #E4E4E7',
+                  borderRadius: '14px',
+                  padding: '1rem',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: '0.75rem',
+                  boxShadow: '0 1px 3px rgba(0,0,0,0.03)'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px' }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 800, color: '#09090B', fontSize: '0.98rem' }}>{teacher.fullName}</div>
+                    <div style={{ fontSize: '0.76rem', color: '#71717A', marginTop: '2px', wordBreak: 'break-all' }}>{teacher.email}</div>
+                  </div>
+                  <span style={{ fontFamily: 'monospace', fontWeight: 700, fontSize: '0.74rem', color: '#09090B', background: '#F4F4F5', padding: '3px 8px', borderRadius: '6px', border: '1px solid #E4E4E7', flexShrink: 0 }}>
+                    {teacher.staffId || '—'}
+                  </span>
+                </div>
+
+                <div style={{ fontSize: '0.78rem' }}>
+                  {teacherAssignCount === 0 ? (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#FFFBEB', color: '#B45309', border: '1px solid #FDE68A', padding: '3px 9px', borderRadius: '999px', fontWeight: 700 }}>
+                      <i className="fas fa-exclamation-circle"></i>
+                      No class assigned yet
+                    </span>
+                  ) : (
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#ECFDF5', color: '#047857', border: '1px solid #A7F3D0', padding: '3px 9px', borderRadius: '999px', fontWeight: 700 }}>
+                      <i className="fas fa-check-circle"></i>
+                      {teacherAssignCount} class/subject{teacherAssignCount > 1 ? 's' : ''} assigned
+                    </span>
+                  )}
+                </div>
+
+                <div style={{ display: 'flex', gap: '8px', alignItems: 'center', paddingTop: '0.35rem', borderTop: '1px solid #F4F4F5' }}>
+                  <button
+                    type="button"
+                    className="teacher-pill-btn assign"
+                    style={{ flex: 1 }}
+                    onClick={() => handleOpenAssignModal(teacher)}
+                  >
+                    <i className="fas fa-chalkboard-user"></i>
+                    <span>Assign Class</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="teacher-pill-btn whatsapp"
+                    style={{ flex: 1 }}
+                    onClick={() => setNewlyRegisteredTeacher(teacher)}
+                  >
+                    <i className="fab fa-whatsapp"></i>
+                    <span>Send Login</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="teacher-pill-btn delete"
+                    title="Remove Teacher"
+                    aria-label="Remove Teacher"
+                    onClick={() => handleDeleteTeacher(teacher.id)}
+                  >
+                    <i className="fas fa-trash"></i>
+                  </button>
+                </div>
+              </div>
+            );
+          }) : (
+            <div style={{ background: '#FFFFFF', border: '1px dashed #D4D4D8', borderRadius: '14px', padding: '2rem 1.25rem', textAlign: 'center' }}>
+              <div style={{ fontWeight: 800, color: '#09090B', marginBottom: '0.35rem' }}>No teachers registered yet</div>
+              <div style={{ fontSize: '0.82rem', color: '#71717A', marginBottom: '1rem' }}>Tap below to add your first teacher account.</div>
+              <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
+                <i className="fas fa-user-plus"></i>
+                <span>Register Your First Teacher</span>
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

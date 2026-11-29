@@ -2,17 +2,59 @@ import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import { VitePWA } from 'vite-plugin-pwa'
 
+const BUILD_ID = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+const BUILT_AT = new Date().toISOString()
+
+/**
+ * Emits `/version.json` on every production build (and serves it in dev)
+ * so running clients immediately detect new Git deployments without reinstalling.
+ */
+function buildVersionManifestPlugin() {
+  const payload = JSON.stringify({ buildId: BUILD_ID, builtAt: BUILT_AT }, null, 2)
+  return {
+    name: 'labour-edu-version-manifest',
+    configureServer(server) {
+      server.middlewares.use('/version.json', (_req, res) => {
+        res.setHeader('Content-Type', 'application/json')
+        res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate')
+        res.end(payload)
+      })
+    },
+    generateBundle() {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'version.json',
+        source: payload
+      })
+    }
+  }
+}
+
 // https://vitejs.dev/config/
 export default defineConfig({
+  define: {
+    __APP_BUILD_ID__: JSON.stringify(BUILD_ID),
+    __APP_BUILT_AT__: JSON.stringify(BUILT_AT),
+  },
   server: {
     host: true,
     port: 5173,
   },
   plugins: [
     react(),
+    buildVersionManifestPlugin(),
     VitePWA({
-      registerType: 'autoUpdate',
-      includeAssets: ['logo.png', 'favicon.png', 'app-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'apple-touch-icon.png', 'offline.html'],
+      registerType: 'prompt',
+      includeAssets: [
+        'logo.png',
+        'favicon.png',
+        'app-icon.png',
+        'pwa-192x192.png',
+        'pwa-512x512.png',
+        'apple-touch-icon.png',
+        'offline.html',
+        'sw-custom.js'
+      ],
       manifest: {
         id: '/?v=3',
         name: 'Labour Edu Report System',
@@ -46,10 +88,15 @@ export default defineConfig({
       workbox: {
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,mp4,webm,woff,woff2}'],
+        globIgnores: ['**/version.json', '**/sw-custom.js'],
         navigateFallback: '/index.html',
-        skipWaiting: true,
-        clientsClaim: true,
+        cleanupOutdatedCaches: true,
+        importScripts: ['/sw-custom.js'],
         runtimeCaching: [
+          {
+            urlPattern: /\/version\.json(\?.*)?$/i,
+            handler: 'NetworkOnly'
+          },
           {
             urlPattern: /^https:\/\/.*\.supabase\.co\/storage\/v1\/object\/public\/.*/i,
             handler: 'CacheFirst',

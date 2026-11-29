@@ -8,6 +8,7 @@ import { enqueueSync, drainOutbox } from '../../services/syncEngine';
 import { compressImageToBlob, processDualSchoolLogo, blobToDataURL } from '../../utils/imageUtils';
 import authService from '../../services/authService';
 import { DEFAULT_GRADING_SCALE } from '../../lib/grading';
+import SetupFlowBar from '../../components/headteacher/SetupFlowBar';
 
 const Settings = () => {
   const { user, updateProfile } = useAuth();
@@ -836,17 +837,22 @@ const Settings = () => {
 
       <div className="fade-in" style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem', maxWidth: '1200px', margin: '0 auto', width: '100%' }}>
         
+        {/* Unified School Setup & Info Switcher for Headteachers */}
+        {isAdmin && <SetupFlowBar active="settings" />}
+
         {/* Executive Header Banner */}
         <div className="settings-header-banner">
           <div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 9px', borderRadius: '999px', background: 'rgba(37, 99, 235, 0.2)', border: '1px solid rgba(37, 99, 235, 0.35)', color: '#60A5FA', fontSize: '0.72rem', fontWeight: 800, marginBottom: '0.5rem' }}>
-              <i className="fas fa-sliders"></i> Portal Settings
+              <i className="fas fa-sliders"></i> {isAdmin ? 'School Information' : 'My Settings'}
             </div>
             <h1 style={{ fontFamily: 'Outfit, sans-serif', fontSize: '1.65rem', fontWeight: 800, margin: '0 0 4px', letterSpacing: '-0.02em', color: '#FFFFFF' }}>
-              Settings &amp; Preferences
+              {isAdmin ? 'School Info & Settings' : 'Profile & Settings'}
             </h1>
-            <p style={{ margin: 0, color: '#A1A1AA', fontSize: '0.84rem', maxWidth: '460px' }}>
-              Manage school identity, academic grading, user profile, and security.
+            <p style={{ margin: 0, color: '#A1A1AA', fontSize: '0.84rem', maxWidth: '480px' }}>
+              {isAdmin
+                ? 'Set your school name, logo, active term dates, headteacher signature, and grading rules.'
+                : 'Manage your profile details and account password.'}
             </p>
           </div>
 
@@ -876,7 +882,7 @@ const Settings = () => {
             <div style={{ background: 'rgba(255, 255, 255, 0.05)', border: '1px solid rgba(255, 255, 255, 0.08)', borderRadius: '12px', padding: '0.75rem 1.1rem', minWidth: '90px' }}>
               <div style={{ fontSize: '0.68rem', color: '#A1A1AA', fontWeight: 700, textTransform: 'uppercase' }}>Role</div>
               <div style={{ fontSize: '1rem', fontWeight: 800, color: '#10B981', marginTop: '2px' }}>
-                {user?.role === 'super_admin' ? 'Admin' : 'Teacher'}
+                {isAdmin ? 'Headteacher' : 'Teacher'}
               </div>
             </div>
           </div>
@@ -913,6 +919,29 @@ const Settings = () => {
             );
           })}
         </div>
+
+        {/* Plain-English 3-Step Guide for Setting School Info */}
+        {isAdmin && activeTab === 'school' && (
+          <div style={{
+            background: '#EFF6FF',
+            border: '1px solid #BFDBFE',
+            borderRadius: '14px',
+            padding: '0.9rem 1.15rem',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '0.55rem'
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontWeight: 800, fontSize: '0.86rem', color: '#1E3A8A' }}>
+              <i className="fas fa-circle-info" style={{ color: '#2563EB' }}></i>
+              <span>How to set up your school information (appears on all report cards):</span>
+            </div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '0.5rem', fontSize: '0.78rem', color: '#1E40AF', fontWeight: 600 }}>
+              <div><strong>1. Identity:</strong> Enter School Name, Motto &amp; Logo</div>
+              <div><strong>2. Term Dates:</strong> Pick Academic Year, Term &amp; Dates</div>
+              <div><strong>3. Save:</strong> Tap <strong>Save Settings</strong> at the bottom</div>
+            </div>
+          </div>
+        )}
 
         {/* ── TAB 1: SCHOOL & ACADEMIC CALENDAR ───────────────────────────── */}
         {activeTab === 'school' && isAdmin && (
