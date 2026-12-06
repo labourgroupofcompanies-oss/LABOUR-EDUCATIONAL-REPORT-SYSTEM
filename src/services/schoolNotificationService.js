@@ -1,6 +1,7 @@
 import { db } from '../lib/db';
 import { supabase } from '../lib/supabase';
 import { playNotificationChime } from './platformNotificationService';
+import pushNotificationService from './pushNotificationService';
 import { eventBus } from './eventBus';
 import blogService from './blogService';
 import broadcastService from './broadcastService';
@@ -170,6 +171,18 @@ class SchoolNotificationService {
 
     if (triggerChime && isNewLiveEvent) {
       playNotificationChime();
+    }
+
+    // Layer 1 Live Push: dispatch native OS popup notification via SW (with Notification API fallback)
+    if (isNewLiveEvent) {
+      pushNotificationService.showLiveNotification({
+        id: notification.id,
+        title: notification.title,
+        body: notification.message,
+        category: notification.category,
+        url: notification.actionUrl || '/',
+        timestamp: notification.timestamp,
+      });
     }
 
     this.notifyListeners(isNewLiveEvent ? notification : null);
@@ -640,7 +653,7 @@ class SchoolNotificationService {
                 id: `wallet_live_${tx?.id || Date.now()}`,
                 title: '💳 Wallet Deposit Confirmed',
                 message: `GHS ${(Number(tx?.amount) || 0).toFixed(2)} credited via Mobile Money / Paystack.`,
-                category: 'finance',
+                category: 'payments',
                 actionUrl: '/financials',
                 actionLabel: 'View Wallet',
                 severity: 'success'
@@ -649,7 +662,82 @@ class SchoolNotificationService {
           )
           .subscribe();
 
-        this.realtimeChannels.push(scoreChannel, referralChannel, walletChannel);
+        // 4. Listen for incoming parent messages
+        const messagesChannel = supabase
+          .channel(`school_messages_${contextId}_${Date.now()}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'report_messages', filter: `school_id=eq.${contextId}` },
+            (payload) => {
+              const msg = payload.new;
+              if (msg && msg.sender_role === 'parent') {
+                this.addNotification({
+                  id: `msg_live_${msg.id || Date.now()}`,
+                  title: '💬 New Parent Message',
+                  message: msg.content || `New message from parent (${msg.parent_phone || 'Guardian'}).`,
+                  category: 'messages',
+                  actionUrl: '/p-update',
+                  actionLabel: 'View Messages',
+                  severity: 'info'
+                }, true, true);
+              }
+            }
+          )
+          .subscribe();
+
+        // 5. Listen for support ticket replies & updates
+        const supportChannel = supabase
+          .channel(`school_support_${contextId}_${Date.now()}`)
+          .on(
+            'postgres_changes',
+            { event: '*', schema: 'public', table: 'platform_support_tickets', filter: `school_id=eq.${contextId}` },
+            (payload) => {
+              const t = payload.new;
+              if (!t) return;
+              const isNew = payload.eventType === 'INSERT';
+              this.addNotification({
+                id: `support_live_${t.id}_${t.updated_at || Date.now()}`,
+                title: isNew ? '🎧 Support Ticket Opened' : '🎧 Support Ticket Updated',
+                message: `${t.title || 'Support inquiry'} — Status: ${t.status || 'Open'}.`,
+                category: 'support',
+                actionUrl: '/support',
+                actionLabel: 'Open Support',
+                severity: t.priority === 'urgent' || t.priority === 'high' ? 'urgent' : 'warning'
+              }, true, true);
+            }
+          )
+          .subscribe();
+
+        // 6. Listen for new school signups / profile registrations
+        const signupChannel = supabase
+          .channel(`school_signups_${contextId}_${Date.now()}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'report_schools' },
+            (payload) => {
+              const s = payload.new;
+              if (!s) return;
+              this.addNotification({
+                id: `signup_live_${s.id || Date.now()}`,
+                title: '🏫 New School Signup',
+                message: `${s.name || 'A new school'} just joined Labour Edu (${s.district || s.region || 'Ghana'}).`,
+                category: 'signups',
+                actionUrl: '/',
+                actionLabel: 'View Dashboard',
+                severity: 'success'
+              }, true, true);
+            }
+          )
+          .subscribe();
+
+        this.realtimeChannels.push(
+          scoreChannel,
+          referralChannel,
+          walletChannel,
+          messagesChannel,
+          supportChannel,
+          signupChannel
+        );
 
       } else if (role === 'teacher') {
         const assignChannel = supabase
@@ -715,7 +803,51 @@ class SchoolNotificationService {
           )
           .subscribe();
 
-        this.realtimeChannels.push(reportChannel);
+        const parentMsgChannel = supabase
+          .channel(`parent_messages_${contextId}_${Date.now()}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'report_messages', filter: `parent_phone=eq.${contextId}` },
+            (payload) => {
+              const msg = payload.new;
+              if (msg && msg.sender_role === 'head_teacher') {
+                this.addNotification({
+                  id: `parent_msg_live_${msg.id || Date.now()}`,
+                  title: '💬 Message from Headteacher',
+                  message: msg.content || 'You have a new message from the school.',
+                  category: 'messages',
+                  actionUrl: '/parent/messages',
+                  actionLabel: 'Read Message',
+                  severity: 'info'
+                }, true, true);
+              }
+            }
+          )
+          .subscribe();
+
+        const parentAlertsChannel = supabase
+          .channel(`parent_alerts_${contextId}_${Date.now()}`)
+          .on(
+            'postgres_changes',
+            { event: 'INSERT', schema: 'public', table: 'report_notifications' },
+            (payload) => {
+              const alert = payload.new;
+              if (alert && (!alert.parent_phone || String(alert.parent_phone) === String(contextId))) {
+                this.addNotification({
+                  id: `parent_alert_live_${alert.id || Date.now()}`,
+                  title: `🔔 ${alert.title || 'School Alert'}`,
+                  message: alert.content || 'New announcement from your child’s school.',
+                  category: 'alerts',
+                  actionUrl: '/parent/dashboard',
+                  actionLabel: 'View Alert',
+                  severity: 'info'
+                }, true, true);
+              }
+            }
+          )
+          .subscribe();
+
+        this.realtimeChannels.push(reportChannel, parentMsgChannel, parentAlertsChannel);
       }
 
       // Universal Blog Channel (for Headteachers, Teachers, and Parents)

@@ -52,6 +52,58 @@ const ParentProtectedRoute = ({ children }) => {
 };
 
 
+const PushNavigationListener = () => {
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const goToTarget = (rawUrl) => {
+      if (!rawUrl) return;
+      const target = String(rawUrl);
+      if (target.startsWith('/')) {
+        navigate(target);
+        return;
+      }
+      try {
+        const parsed = new URL(target, window.location.origin);
+        if (parsed.origin === window.location.origin) {
+          navigate(`${parsed.pathname}${parsed.search}${parsed.hash}`);
+        } else {
+          window.location.href = parsed.href;
+        }
+      } catch (_) {
+        navigate('/');
+      }
+    };
+
+    const handleSwMessage = (event) => {
+      if (event?.data?.type === 'PUSH_NAVIGATE' && event.data.url) {
+        goToTarget(event.data.url);
+      }
+    };
+
+    const handleFallbackNavigate = (event) => {
+      if (event?.detail?.url) {
+        goToTarget(event.detail.url);
+      }
+    };
+
+    const hasSw = typeof navigator !== 'undefined' && 'serviceWorker' in navigator;
+    if (hasSw) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+    window.addEventListener('push-navigate-fallback', handleFallbackNavigate);
+
+    return () => {
+      if (hasSw) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
+      window.removeEventListener('push-navigate-fallback', handleFallbackNavigate);
+    };
+  }, [navigate]);
+
+  return null;
+};
+
 const AuthListener = () => {
   const navigate = useNavigate();
 
@@ -117,6 +169,7 @@ function App() {
         <MobileInstallPrompt />
         <Router future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
           <AuthListener />
+          <PushNavigationListener />
           <GlobalAICopilot />
           <Routes>
             <Route path="/login" element={<Login />} />

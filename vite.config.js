@@ -53,7 +53,8 @@ export default defineConfig({
         'pwa-512x512.png',
         'apple-touch-icon.png',
         'offline.html',
-        'sw-custom.js'
+        'sw-custom.js',
+        'push-sw.js'
       ],
       manifest: {
         id: '/?v=3',
@@ -88,10 +89,10 @@ export default defineConfig({
       workbox: {
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,mp4,webm,woff,woff2}'],
-        globIgnores: ['**/version.json', '**/sw-custom.js'],
+        globIgnores: ['**/version.json', '**/sw-custom.js', '**/push-sw.js'],
         navigateFallback: '/index.html',
         cleanupOutdatedCaches: true,
-        importScripts: ['/sw-custom.js'],
+        importScripts: ['/sw-custom.js', '/push-sw.js'],
         runtimeCaching: [
           {
             urlPattern: /\/version\.json(\?.*)?$/i,

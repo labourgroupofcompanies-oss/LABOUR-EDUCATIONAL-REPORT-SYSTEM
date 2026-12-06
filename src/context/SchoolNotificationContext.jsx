@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useEffect, useCallback, use
 import { useAuth } from '../store/AuthContext';
 import authService from '../services/authService';
 import schoolNotificationService from '../services/schoolNotificationService';
+import pushNotificationService from '../services/pushNotificationService';
 import { playNotificationChime } from '../services/platformNotificationService';
 
 const SchoolNotificationContext = createContext(null);
@@ -13,6 +14,7 @@ export const SchoolNotificationProvider = ({ children }) => {
   const [parent, setParent] = useState(() => authService.getCurrentParent());
 
   const [state, setState] = useState(() => schoolNotificationService.getState());
+  const [pushState, setPushState] = useState(() => pushNotificationService.getState());
   const [toasts, setToasts] = useState([]);
   const [soundEnabled, setSoundEnabled] = useState(() => {
     try {
@@ -63,7 +65,12 @@ export const SchoolNotificationProvider = ({ children }) => {
 
     if (contextId) {
       schoolNotificationService.init(role, contextId, userId);
+      pushNotificationService.init({ role, schoolId: role !== 'parent' ? contextId : null });
     }
+
+    const unsubscribePush = pushNotificationService.subscribe((nextPushState) => {
+      setPushState(nextPushState);
+    });
 
     const unsubscribe = schoolNotificationService.subscribe((newState, newNotification) => {
       setState(newState);
@@ -80,6 +87,7 @@ export const SchoolNotificationProvider = ({ children }) => {
     // ✅ Full cleanup: unsubscribe listener AND close realtime channels on unmount
     return () => {
       unsubscribe();
+      unsubscribePush();
       schoolNotificationService.cleanup();
     };
   }, [user?.role, user?.schoolId, user?.id, parent?.phone_number, soundEnabled, dismissToast]);
@@ -89,6 +97,26 @@ export const SchoolNotificationProvider = ({ children }) => {
   const removeNotification = useCallback((id) => schoolNotificationService.removeNotification(id), []);
   const markAllAsRead = useCallback(() => schoolNotificationService.markAllAsRead(), []);
   const clearAll = useCallback(() => schoolNotificationService.clearAll(), []);
+
+  const enablePush = useCallback(() => {
+    const role = user?.role || (parent?.phone_number ? 'parent' : 'guest');
+    const schoolId = user?.schoolId || user?.school_id || null;
+    return pushNotificationService.enablePush({ role, schoolId });
+  }, [user?.role, user?.schoolId, user?.school_id, parent?.phone_number]);
+
+  const setPushEnabled = useCallback((enabled) => {
+    const role = user?.role || (parent?.phone_number ? 'parent' : 'guest');
+    const schoolId = user?.schoolId || user?.school_id || null;
+    return pushNotificationService.setPushEnabled(enabled, { role, schoolId });
+  }, [user?.role, user?.schoolId, user?.school_id, parent?.phone_number]);
+
+  const togglePushCategory = useCallback((categoryId) => {
+    return pushNotificationService.toggleCategory(categoryId);
+  }, []);
+
+  const sendTestPush = useCallback(() => {
+    return pushNotificationService.sendTestPush();
+  }, []);
 
   // ✅ Sound-gated manual add — only chime if sound is on
   const addNotification = useCallback(
@@ -109,7 +137,12 @@ export const SchoolNotificationProvider = ({ children }) => {
     toasts,
     dismissToast,
     soundEnabled,
-    toggleSound
+    toggleSound,
+    pushState,
+    enablePush,
+    setPushEnabled,
+    togglePushCategory,
+    sendTestPush
   }), [
     state.notifications,
     state.unreadCount,
@@ -123,7 +156,12 @@ export const SchoolNotificationProvider = ({ children }) => {
     toasts,
     dismissToast,
     soundEnabled,
-    toggleSound
+    toggleSound,
+    pushState,
+    enablePush,
+    setPushEnabled,
+    togglePushCategory,
+    sendTestPush
   ]);
 
   return (

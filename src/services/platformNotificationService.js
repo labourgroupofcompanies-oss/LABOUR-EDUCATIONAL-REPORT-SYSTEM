@@ -1,4 +1,5 @@
 import { supabase } from '../lib/supabase';
+import pushNotificationService from './pushNotificationService';
 
 const NOTIFICATIONS_STORAGE_KEY = 'platform_super_admin_notifications';
 const READ_IDS_STORAGE_KEY = 'platform_super_admin_read_notification_ids';
@@ -159,6 +160,18 @@ class PlatformNotificationService {
     
     if (triggerChime && isNewLiveEvent) {
       playNotificationChime();
+    }
+
+    // Layer 1 Live Push: dispatch native OS popup notification
+    if (isNewLiveEvent) {
+      pushNotificationService.showLiveNotification({
+        id: notification.id,
+        title: notification.title,
+        body: notification.message,
+        category: notification.category,
+        url: notification.actionUrl || '/',
+        timestamp: notification.timestamp,
+      });
     }
 
     this.notifyListeners(isNewLiveEvent ? notification : null);
