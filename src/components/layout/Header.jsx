@@ -192,7 +192,9 @@ const Header = ({ title, onMenuClick }) => {
             gap: 4px !important;
           }
           .header-logout-btn {
-            display: none !important;
+            width: 30px !important;
+            height: 30px !important;
+            display: flex !important;
           }
         }
         @media (max-width: 420px) {
