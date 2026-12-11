@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { termKey, yearKey, resolveEffectiveSubjectList, scoreMatchesLearner } from '../../utils/scoreKeyUtils';
 
 const ClassBroadsheetModal = ({
   isOpen,
@@ -64,19 +65,27 @@ const ClassBroadsheetModal = ({
       );
     }
 
+    const selectedNormTerm = termKey(currentTerm);
+    const selectedNormYear = yearKey(currentAcademicYear);
+
+    // Filter term/year scores first so we never mix terms and can surface all scored subjects
+    const matchingTermScores = (scores || []).filter(sc => {
+      const scTerm = termKey(sc.term || sc.termId);
+      const scYear = yearKey(sc.academicYear || sc.academic_year);
+      const termMatch = !scTerm || !selectedNormTerm || scTerm === selectedNormTerm;
+      const yearMatch = !scYear || !selectedNormYear || scYear === selectedNormYear;
+      return termMatch && yearMatch;
+    });
+
+    const classLearnerScores = matchingTermScores.filter(sc =>
+      targetLearners.some(l => scoreMatchesLearner(sc, l))
+    );
+
     let targetSubjects = subjects || [];
-    // If class-specific subjects exist, optionally filter
-    if (currentClassId && classSubjects && classSubjects.length > 0) {
-      const activeClassSubIds = new Set(
-        classSubjects
-          .filter(cs => String(cs.classId) === String(currentClassId))
-          .map(cs => String(cs.subjectId))
-      );
-      if (activeClassSubIds.size > 0) {
-        const filtered = targetSubjects.filter(s => activeClassSubIds.has(String(s.id)));
-        if (filtered.length > 0) {
-          targetSubjects = filtered;
-        }
+    if (currentClassId && currentClassId !== 'all') {
+      const effective = resolveEffectiveSubjectList(classSubjects || [], targetSubjects, currentClassId, classLearnerScores);
+      if (effective.length > 0) {
+        targetSubjects = effective;
       }
     }
 
@@ -89,29 +98,15 @@ const ClassBroadsheetModal = ({
       return true;
     });
 
-    const normTerm = (t) => String(t || '').toLowerCase().replace(/term\s*/i, '').trim();
-    const normYear = (y) => String(y || '').replace(/[\/\-\_\s]/g, '').trim();
-
-    const selectedNormTerm = normTerm(currentTerm);
-    const selectedNormYear = normYear(currentAcademicYear);
-
-    // Build multi-key score lookup map
+    // Build multi-key score lookup map strictly from matchingTermScores
     const scoreMap = new Map();
-    (scores || []).forEach(sc => {
-      const scTerm = normTerm(sc.term || sc.termId);
-      const scYear = normYear(sc.academicYear || sc.academic_year);
+    matchingTermScores.forEach(sc => {
+      const lIdKeys = [sc.learnerId, sc.learner_id, String(sc.learnerId), String(sc.learner_id)].filter(Boolean);
+      const sIdKeys = [sc.subjectId, sc.subject_id, String(sc.subjectId), String(sc.subject_id)].filter(Boolean);
 
-      const termMatch = !scTerm || !selectedNormTerm || scTerm === selectedNormTerm;
-      const yearMatch = !scYear || !selectedNormYear || scYear === selectedNormYear;
-
-      if (termMatch && yearMatch) {
-        const lIdKeys = [sc.learnerId, sc.learner_id, String(sc.learnerId), String(sc.learner_id)].filter(Boolean);
-        const sIdKeys = [sc.subjectId, sc.subject_id, String(sc.subjectId), String(sc.subject_id)].filter(Boolean);
-
-        for (const lk of lIdKeys) {
-          for (const sk of sIdKeys) {
-            scoreMap.set(`${lk}_${sk}`, sc);
-          }
+      for (const lk of lIdKeys) {
+        for (const sk of sIdKeys) {
+          scoreMap.set(`${lk}_${sk}`, sc);
         }
       }
     });
@@ -134,9 +129,9 @@ const ClassBroadsheetModal = ({
           if (sc) break;
         }
 
-        // Direct fallback search if scoreMap key mismatch
-        if (!sc && scores) {
-          sc = scores.find(item => {
+        // Direct fallback search strictly within matchingTermScores (never leak another term!)
+        if (!sc && matchingTermScores.length > 0) {
+          sc = matchingTermScores.find(item => {
             const itemLId = String(item.learnerId || item.learner_id || '');
             const itemSId = String(item.subjectId || item.subject_id || '');
             const matchL = lKeys.some(k => String(k) === itemLId);

@@ -522,6 +522,30 @@ db.version(25).stores({
   referrals: 'id, referrerSchoolId, referredSchoolId, referralCodeUsed, status, rewardAmount, welcomeBonusAmount, fraudScore, fraudFlag, consumedForFreeTerm, consumedTerm, createdAt, [referrerSchoolId+status], [referrerSchoolId+consumedForFreeTerm], [referredSchoolId]'
 });
 
+// v26 — adds dedupeKey index on outbox for full, non-truncated offline mutation deduplication
+db.version(26).stores({
+  outbox: '++id, operation, table, schoolId, status, createdAt, dedupeKey, [schoolId+status]'
+});
+
+// ─── Guard: never let a profile cache write wipe the offline password check ──
+// Many sync paths call db.profiles.put() with a fresh object built from Supabase,
+// which would otherwise erase passwordHash / passwordSalt and break offline login.
+// Only authService writes these fields, always with a non-empty value.
+const OFFLINE_CREDENTIAL_FIELDS = ['passwordHash', 'passwordSalt'];
+db.profiles.hook('updating', (modifications, _primKey, existing) => {
+  const preserved = {};
+  for (const field of OFFLINE_CREDENTIAL_FIELDS) {
+    if (
+      Object.prototype.hasOwnProperty.call(modifications, field) &&
+      !modifications[field] &&
+      existing?.[field]
+    ) {
+      preserved[field] = existing[field];
+    }
+  }
+  return Object.keys(preserved).length ? preserved : undefined;
+});
+
 export default db;
 
 

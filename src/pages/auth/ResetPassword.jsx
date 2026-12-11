@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../../lib/supabase';
+import { updateLocalPasswordVerifier } from '../../services/authService';
 
 const ResetPassword = () => {
   const [newPassword, setNewPassword] = useState('');
@@ -47,11 +48,14 @@ const ResetPassword = () => {
     setLoading(true);
 
     try {
-      const { error: updateErr } = await supabase.auth.updateUser({
+      const { data: updateData, error: updateErr } = await supabase.auth.updateUser({
         password: newPassword,
       });
 
       if (updateErr) throw updateErr;
+
+      // Keep this device's offline sign-in check in step with the new password
+      await updateLocalPasswordVerifier(updateData?.user?.id, newPassword);
 
       setSuccess('Your password has been updated successfully! Redirecting to the sign-in page...');
       

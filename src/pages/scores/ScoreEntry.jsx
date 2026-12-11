@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import Layout from '../../components/layout/Layout';
 import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
@@ -6,10 +6,19 @@ import { useLiveQuery } from 'dexie-react-hooks';
 import { calculateCaTotal, calculateExamTotal, calculateTotal, calculateGrade, DEFAULT_GRADING_SCALE } from '../../lib/grading';
 import { useAuth } from '../../store/AuthContext';
 import { useSearchParams } from 'react-router-dom';
-import { enqueueSync } from '../../services/syncEngine';
+import { enqueueSync, sweepUnsyncedScoresToOutbox, drainOutbox } from '../../services/syncEngine';
 import { filterLearnersForSubject, getLanguageLabel } from '../../utils/languageUtils';
 import { getTeacherIdentifierSet, isAssignmentForTeacher } from '../../utils/teacherUtils';
 import LogoPreloader from '../../components/common/LogoPreloader';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  termsMatch,
+  yearsMatch,
+  scoreMatchesLearner,
+  shouldCloudOverwriteLocal,
+  isUuid
+} from '../../utils/scoreKeyUtils';
 
 const DEFAULT_CA_BREAKDOWN = [
   { id: 'tests', label: 'Class Tests', count: 2, maxScore: 15, enabled: true },
@@ -553,8 +562,8 @@ const ScoreEntry = () => {
               (String(s.schoolId) === String(currentSid) || String(s.school_id || '') === String(currentSid)) &&
               (String(s.classId) === targetClassStr || (!isNaN(targetClassNum) && Number(s.classId) === targetClassNum)) &&
               (String(s.subjectId) === targetSubjectStr || (!isNaN(targetSubjectNum) && Number(s.subjectId) === targetSubjectNum)) &&
-              s.term === selectedTerm &&
-              s.academicYear === selectedAcademicYear
+              termsMatch(s.term, selectedTerm) &&
+              yearsMatch(s.academicYear, selectedAcademicYear)
             )
             .toArray();
         } catch (dbErr) {
@@ -580,46 +589,71 @@ const ScoreEntry = () => {
           let resolvedLearnerId = s.learnerId;
 
           // Self-healing: if learnerId is not a UUID, try to resolve it via supabaseId
-          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.learnerId);
-          if (!isUuid) {
+          if (!isUuid(String(s.learnerId || ''))) {
             const matchedLearner = localLearners.find(l => String(l.id) === String(s.learnerId));
             if (matchedLearner && matchedLearner.supabaseId) {
               resolvedLearnerId = matchedLearner.supabaseId;
             }
           }
 
-          scoreMap[resolvedLearnerId] = {
-            caScores: s.caScores || [],
-            examScore: s.examScore ?? '',
-            isSubmitted: s.isSubmitted || false,
-          };
+          // Prefer unsynced or newer local row if duplicate local entries exist
+          const prev = scoreMap[resolvedLearnerId];
+          if (!prev || s.synced === false) {
+            scoreMap[resolvedLearnerId] = {
+              caScores: s.caScores || [],
+              examScore: s.examScore ?? '',
+              isSubmitted: s.isSubmitted || false,
+            };
+          }
         }
         setScores(scoreMap);
 
         // 2. SECOND: Quiet background check from cloud (non-blocking, only if online)
+        // Queries by school + subject + term + year (not restricted by class_id) so if a teacher's screen
+        // appeared empty due to class_id reconciliation/promotion drift, it immediately refills with cloud marks!
         if (navigator.onLine && user?.schoolId) {
           try {
-            const { data: cloudScores, error } = await supabase
+            const cleanTerm = normalizeTerm(selectedTerm);
+            const cleanYear = normalizeAcademicYear(selectedAcademicYear);
+            const classLearnerUuidSet = new Set(
+              localLearners
+                .filter(l => Number(l.currentClassId) === targetClassNum || String(l.currentClassId) === targetClassStr)
+                .map(l => l.supabaseId)
+                .filter(Boolean)
+            );
+
+            const { data: rawCloudScores, error } = await supabase
               .from('report_scores')
               .select('*')
               .eq('school_id', user.schoolId)
-              .eq('class_id', !isNaN(targetClassNum) ? targetClassNum : selectedClass)
               .eq('subject_id', !isNaN(targetSubjectNum) ? targetSubjectNum : selectedSubject)
-              .eq('academic_year', selectedAcademicYear)
-              .eq('term', selectedTerm);
+              .eq('academic_year', cleanYear)
+              .eq('term', cleanTerm);
+
+            const cloudScores = (rawCloudScores || []).filter(cs =>
+              Number(cs.class_id) === targetClassNum ||
+              String(cs.class_id) === targetClassStr ||
+              classLearnerUuidSet.has(cs.learner_id)
+            );
 
             if (cloudScores && !error) {
               let updatedAny = false;
               for (const cs of cloudScores) {
-                const existing = await db.scores
-                  .where('learnerId').equals(cs.learner_id)
-                  .filter(s => 
-                    (String(s.classId) === String(cs.class_id) || Number(s.classId) === Number(cs.class_id)) && 
-                    (String(s.subjectId) === String(cs.subject_id) || Number(s.subjectId) === Number(cs.subject_id)) && 
-                    s.term === cs.term && 
-                    s.academicYear === cs.academic_year
+                const matchedLearner = localLearners.find(
+                  l => String(l.supabaseId) === String(cs.learner_id) || String(l.id) === String(cs.learner_id)
+                );
+
+                const matchingLocals = await db.scores
+                  .where('schoolId').equals(String(user.schoolId))
+                  .filter(s =>
+                    (String(s.learnerId) === String(cs.learner_id) || (matchedLearner && scoreMatchesLearner(s, matchedLearner))) &&
+                    Number(s.subjectId) === Number(cs.subject_id) &&
+                    termsMatch(s.term, cs.term) &&
+                    yearsMatch(s.academicYear, cs.academic_year)
                   )
-                  .first();
+                  .toArray();
+
+                const existing = matchingLocals[0] || null;
 
                 const entry = {
                   learnerId:    cs.learner_id,
@@ -634,15 +668,20 @@ const ScoreEntry = () => {
                   remark:       cs.remark || '',
                   isSubmitted:  cs.is_submitted || false,
                   termId:       null,
-                  term:         cs.term || '',
-                  academicYear: cs.academic_year || '',
+                  term:         normalizeTerm(cs.term),
+                  academicYear: normalizeAcademicYear(cs.academic_year),
                   updatedAt:    cs.updated_at,
                   synced:       true,
                 };
 
                 if (existing) {
-                  if (existing.synced !== false) {
+                  const anyUnsynced = matchingLocals.some(m => m.synced === false && (Number(m.totalScore || 0) > 0 || Number(m.classScore || 0) > 0));
+                  const localIsEmptyAndCloudHasMarks = Number(existing.totalScore || 0) === 0 && Number(cs.total_score || 0) > 0;
+                  if ((!anyUnsynced && shouldCloudOverwriteLocal(existing, cs)) || localIsEmptyAndCloudHasMarks) {
                     await db.scores.update(existing.id, entry);
+                    if (matchingLocals.length > 1) {
+                      await db.scores.bulkDelete(matchingLocals.slice(1).map(m => m.id));
+                    }
                     updatedAny = true;
                   }
                 } else {
@@ -653,24 +692,29 @@ const ScoreEntry = () => {
 
               if (updatedAny) {
                 const refreshed = await db.scores
-                  .filter(s => 
-                    (String(s.schoolId) === String(currentSid) || String(s.school_id || '') === String(currentSid)) && 
-                    (String(s.classId) === targetClassStr || (!isNaN(targetClassNum) && Number(s.classId) === targetClassNum)) && 
-                    (String(s.subjectId) === targetSubjectStr || (!isNaN(targetSubjectNum) && Number(s.subjectId) === targetSubjectNum)) && 
-                    s.term === selectedTerm && 
-                    s.academicYear === selectedAcademicYear
+                  .filter(s =>
+                    (String(s.schoolId) === String(currentSid) || String(s.school_id || '') === String(currentSid)) &&
+                    (String(s.classId) === targetClassStr || (!isNaN(targetClassNum) && Number(s.classId) === targetClassNum)) &&
+                    (String(s.subjectId) === targetSubjectStr || (!isNaN(targetSubjectNum) && Number(s.subjectId) === targetSubjectNum)) &&
+                    termsMatch(s.term, selectedTerm) &&
+                    yearsMatch(s.academicYear, selectedAcademicYear)
                   )
                   .toArray();
 
                 const refreshedMap = {};
                 for (const s of refreshed) {
-                  refreshedMap[s.learnerId] = {
+                  let resolvedId = s.learnerId;
+                  if (!isUuid(String(resolvedId || ''))) {
+                    const ml = localLearners.find(l => String(l.id) === String(s.learnerId));
+                    if (ml?.supabaseId) resolvedId = ml.supabaseId;
+                  }
+                  refreshedMap[resolvedId] = {
                     caScores: s.caScores || [],
                     examScore: s.examScore ?? '',
                     isSubmitted: s.isSubmitted || false,
                   };
                 }
-                setScores(prev => ({ ...refreshedMap, ...prev }));
+                setScores(prev => (isDirty ? { ...refreshedMap, ...prev } : refreshedMap));
               }
             }
           } catch (err) {
@@ -683,205 +727,12 @@ const ScoreEntry = () => {
   }, [selectedClass, selectedSubject, selectedAcademicYear, selectedTerm, user?.schoolId, isDirty]);
 
   const syncUnsyncedScores = useCallback(async () => {
-    if (!navigator.onLine || !user?.schoolId) return;
+    if (!user?.schoolId) return;
     try {
-      // 1. Find groups that have unsynced scores — these need to be uploaded
-      const unsynced = await db.scores.filter(s => !s.synced && (String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId))).toArray();
-      if (unsynced.length === 0) return;
-
-      console.log(`[Score Sync] Found ${unsynced.length} unsynced score(s). Resolving mappings...`);
-
-      // Collect the unique group keys that need syncing
-      const groupKeysToSync = new Set();
-      let hasDeferredScores = false;
-      for (const s of unsynced) {
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.learnerId);
-        if (!isUuid) {
-          const matchedLearner = await db.learners.get(Number(s.learnerId));
-          if (!matchedLearner || (String(matchedLearner.schoolId) !== String(user.schoolId) && String(matchedLearner.school_id || '') !== String(user.schoolId))) {
-            console.warn(`[Score Sync] Skipping score for learner ${s.learnerId} — does not belong to school ${user.schoolId}.`);
-            continue;
-          }
-          if (matchedLearner && matchedLearner.supabaseId) {
-            // Learner now has a UUID — heal the score's learnerId so subsequent syncs work
-            await db.scores.update(s.id, { learnerId: matchedLearner.supabaseId });
-            console.log(`[Score Sync] Healed score learnerId for "${matchedLearner.fullName}": ${s.learnerId} → ${matchedLearner.supabaseId}`);
-          } else {
-            // Learner hasn't synced to the cloud yet — defer this score group.
-            // It will be re-queued automatically once the learner reconciles in syncEngine.
-            console.log(`[Score Sync] Learner (Dexie id=${s.learnerId}) is not yet synced — deferring score group ${s.classId}_${s.subjectId}_${s.term}_${s.academicYear} until learner sync completes.`);
-            hasDeferredScores = true;
-            continue;
-          }
-        }
-        groupKeysToSync.add(`${s.classId}_${s.subjectId}_${s.term}_${s.academicYear}`);
+      await sweepUnsyncedScoresToOutbox(user.schoolId);
+      if (navigator.onLine) {
+        await drainOutbox();
       }
-      if (hasDeferredScores) {
-        console.log('[Score Sync] Some scores were deferred because their learner is still pending cloud sync. They will auto-sync once the learner is reconciled.');
-      }
-
-      // 2. For each group, upload ALL local scores (synced + unsynced).
-      // This is critical: the delete_insert operation wipes ALL rows for the group from Supabase
-      // before re-inserting. If we only uploaded unsynced rows, we'd permanently delete the
-      // synced scores from Supabase (scores entered by teachers on other devices).
-      for (const groupKey of groupKeysToSync) {
-        const [classIdStr, subjectIdStr, term, academicYear] = groupKey.split('_');
-        let classId   = Number(classIdStr);
-        let subjectId = Number(subjectIdStr);
-
-        // Pre-reconcile subjectId against Supabase/Dexie
-        try {
-          const { data: subRemote } = await supabase.from('report_subjects').select('id').eq('id', subjectId).maybeSingle();
-          if (!subRemote?.id) {
-            const localSub = await db.subjects.get(subjectId);
-            if (localSub?.name) {
-              const { data: subByName } = await supabase.from('report_subjects')
-                .select('id')
-                .eq('school_id', user.schoolId)
-                .ilike('name', localSub.name.trim())
-                .maybeSingle();
-              if (subByName?.id) {
-                const newSubId = subByName.id;
-                await db.scores.where('subjectId').equals(subjectId).filter(s => String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId)).modify({ subjectId: newSubId });
-                await db.subjects.delete(subjectId);
-                await db.subjects.put({ ...localSub, id: newSubId });
-                subjectId = newSubId;
-              } else {
-                const { data: newSub } = await supabase.from('report_subjects')
-                  .insert([{ school_id: user.schoolId, name: localSub.name.trim() }])
-                  .select('id')
-                  .single();
-                if (newSub?.id) {
-                  const newSubId = newSub.id;
-                  await db.scores.where('subjectId').equals(subjectId).filter(s => String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId)).modify({ subjectId: newSubId });
-                  await db.subjects.delete(subjectId);
-                  await db.subjects.put({ ...localSub, id: newSubId });
-                  subjectId = newSubId;
-                }
-              }
-            }
-          }
-        } catch (_) {}
-
-        // Pre-reconcile classId against Supabase/Dexie
-        try {
-          const { data: clsRemote } = await supabase.from('report_classes').select('id').eq('id', classId).maybeSingle();
-          if (!clsRemote?.id) {
-            const localCls = await db.classes.get(classId);
-            if (localCls?.name) {
-              const { data: clsByName } = await supabase.from('report_classes')
-                .select('id')
-                .eq('school_id', user.schoolId)
-                .ilike('name', localCls.name.trim())
-                .maybeSingle();
-              if (clsByName?.id) {
-                const newClsId = clsByName.id;
-                await db.scores.where('classId').equals(classId).filter(s => String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId)).modify({ classId: newClsId });
-                await db.classes.delete(classId);
-                await db.classes.put({ ...localCls, id: newClsId });
-                classId = newClsId;
-              } else {
-                const { data: newCls } = await supabase.from('report_classes')
-                  .insert([{ school_id: user.schoolId, name: localCls.name.trim(), teaching_mode: localCls.teachingMode || 'class' }])
-                  .select('id')
-                  .single();
-                if (newCls?.id) {
-                  const newClsId = newCls.id;
-                  await db.scores.where('classId').equals(classId).filter(s => String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId)).modify({ classId: newClsId });
-                  await db.classes.delete(classId);
-                  await db.classes.put({ ...localCls, id: newClsId });
-                  classId = newClsId;
-                }
-              }
-            }
-          }
-        } catch (_) {}
-
-        // Get ALL scores for this group (both synced and unsynced) strictly for THIS school
-        const allGroupScores = await db.scores
-          .filter(s => (String(s.schoolId) === String(user.schoolId) || String(s.school_id || '') === String(user.schoolId)) && Number(s.classId) === classId && Number(s.subjectId) === subjectId && s.term === term && s.academicYear === academicYear)
-          .toArray();
-
-        if (allGroupScores.length === 0) continue;
-
-        const seenLearnerIds = new Set();
-        const insertData = [];
-        for (const s of allGroupScores) {
-          // Resolve UUID
-          let resolvedLearnerId = s.learnerId;
-          const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s.learnerId);
-          if (!isUuid) {
-            const matchedLearner = await db.learners.get(Number(s.learnerId));
-            if (!matchedLearner || (String(matchedLearner.schoolId) !== String(user.schoolId) && String(matchedLearner.school_id || '') !== String(user.schoolId))) {
-              console.warn(`[Score Sync] Skipping foreign score row — learner Dexie id=${s.learnerId} does not belong to school ${user.schoolId}.`);
-              continue;
-            }
-            if (!matchedLearner?.supabaseId) {
-              // Learner hasn't been synced to cloud yet — skip this row from the insert payload.
-              // syncEngine's reconcileInsertedRow will trigger syncUnsyncedScores once learner is reconciled.
-              console.log(`[Score Sync] Skipping score row in group — learner Dexie id=${s.learnerId} has no supabaseId yet.`);
-              continue;
-            }
-            resolvedLearnerId = matchedLearner.supabaseId;
-          }
-
-          if (!resolvedLearnerId || seenLearnerIds.has(resolvedLearnerId)) continue;
-          seenLearnerIds.add(resolvedLearnerId);
-
-          // exam_score: only send null if the value is truly absent (empty string, null, undefined)
-          // Use strict check — do NOT treat 0 as absent (a student can legitimately score 0)
-          const examVal = s.examScore;
-          const examScore = (examVal !== '' && examVal !== null && examVal !== undefined)
-            ? Number(examVal)
-            : null;
-
-          // total_score: preserve 0 (student scored zero) — do NOT use || null which converts 0 to null
-          const totalScore = (s.totalScore !== null && s.totalScore !== undefined && s.totalScore !== '')
-            ? Number(s.totalScore)
-            : null;
-
-          insertData.push({
-            school_id:    user.schoolId,
-            learner_id:   resolvedLearnerId,
-            class_id:     classId,
-            subject_id:   subjectId,
-            ca_scores:    s.caScores || [],
-            exam_score:   examScore,
-            class_score:  Number(s.classScore) || 0,
-            total_score:  totalScore,
-            grade:        s.grade || null,
-            remark:       s.remark || null,
-            is_submitted: s.isSubmitted || false,
-            academic_year: academicYear,
-            term,
-            updated_at:   s.updatedAt || new Date().toISOString()
-          });
-        }
-
-        if (insertData.length === 0) continue;
-
-        console.log(`[Score Sync] Enqueuing ${insertData.length} scores (all local) for Class ${classId}, Subject ${subjectId}...`);
-
-        await enqueueSync(
-          'delete_insert',
-          'report_scores',
-          {
-            deleteFilter: {
-              school_id:    user.schoolId,
-              class_id:     classId,
-              subject_id:   subjectId,
-              term,
-              academic_year: academicYear,
-            },
-            insertData
-          },
-          user.schoolId
-        );
-
-        console.log(`[Score Sync] Enqueued ${insertData.length} scores for Class ${classId}, Subject ${subjectId}. Waiting for outbox to confirm sync.`);
-      }
-
-      console.log('[Score Sync] Finished enqueuing unsynced scores!');
     } catch (err) {
       console.error('[Score Sync] Error during score sync:', err);
     }
@@ -898,6 +749,13 @@ const ScoreEntry = () => {
     };
   }, [user, syncUnsyncedScores]);
 
+  // Tracks learners whose previously non-empty scores were intentionally cleared by the teacher in this session
+  const explicitlyClearedRef = useRef(new Set());
+
+  useEffect(() => {
+    explicitlyClearedRef.current.clear();
+  }, [selectedClass, selectedSubject, selectedAcademicYear, selectedTerm]);
+
   const handleCaChange = (supabaseId, localId, index, value) => {
     if (value !== '') {
       const numVal = Number(value);
@@ -912,9 +770,14 @@ const ScoreEntry = () => {
     setIsDirty(true);
     setScores(prev => {
       const existing = (supabaseId && prev[supabaseId]) || (localId && prev[localId]) || {};
+      const prevVal = existing.caScores?.[index];
+      const key = supabaseId || localId;
+      if (value === '' && prevVal !== undefined && prevVal !== null && prevVal !== '') {
+        if (supabaseId) explicitlyClearedRef.current.add(String(supabaseId));
+        if (localId) explicitlyClearedRef.current.add(String(localId));
+      }
       const currentCa = existing.caScores ? [...existing.caScores] : [];
       currentCa[index] = value;
-      const key = supabaseId || localId;
       return {
         ...prev,
         [key]: {
@@ -938,7 +801,12 @@ const ScoreEntry = () => {
     setIsDirty(true);
     setScores(prev => {
       const existing = (supabaseId && prev[supabaseId]) || (localId && prev[localId]) || {};
+      const prevVal = existing.examScore;
       const key = supabaseId || localId;
+      if (value === '' && prevVal !== undefined && prevVal !== null && prevVal !== '') {
+        if (supabaseId) explicitlyClearedRef.current.add(String(supabaseId));
+        if (localId) explicitlyClearedRef.current.add(String(localId));
+      }
       return {
         ...prev,
         [key]: {
@@ -959,55 +827,132 @@ const ScoreEntry = () => {
     }
     setSavingAction(actionKey);
 
-    const scoreEntries = [];
-
-    // Map object to entries
-    for (const [learnerIdStr, data] of Object.entries(scores)) {
-      const learnerId = learnerIdStr;
-      const caScoresArray = data.caScores || [];
-      const examRaw = data.examScore || 0;
-      
-      const caTotal = calculateCaTotal(caScoresArray, effectiveSettings);
-      const examTotal = calculateExamTotal(examRaw, effectiveSettings);
-      const total = calculateTotal(caTotal, examTotal);
-      const { grade, remark } = calculateGrade(total, effectiveSettings.gradingScale);
-      const now = new Date().toISOString();
-
-      scoreEntries.push({
-        learnerId,
-        schoolId: user.schoolId,
-        classId: Number(selectedClass),
-        subjectId: Number(selectedSubject),
-        caScores: caScoresArray,
-        examScore: examRaw,
-        classScore: caTotal,
-        totalScore: total,
-        grade,
-        remark,
-        isSubmitted: submitFinal,
-        termId: null,
-        term: selectedTerm,
-        academicYear: selectedAcademicYear,
-        updatedAt: now,
-        synced: false
-      });
-    }
+    const cleanTerm = normalizeTerm(selectedTerm);
+    const cleanAcademicYear = normalizeAcademicYear(selectedAcademicYear);
+    const classIdNum = Number(selectedClass);
+    const subjectIdNum = Number(selectedSubject);
+    const now = new Date().toISOString();
 
     try {
-      // Bulk put into Dexie
-      for (const entry of scoreEntries) {
-        const existing = await db.scores
-          .where('learnerId').equals(entry.learnerId)
-          .filter(s => (String(s.schoolId) === String(user.schoolId) || !s.schoolId) && s.classId === entry.classId && s.subjectId === entry.subjectId && s.term === entry.term && s.academicYear === entry.academicYear)
-          .first();
+      const schoolLearners = await db.learners
+        .filter(l => String(l.schoolId) === String(user.schoolId) || String(l.school_id || '') === String(user.schoolId))
+        .toArray();
 
-        if (existing) {
-          await db.scores.update(existing.id, entry);
+      const scoreEntries = [];
+      const outboxRows = [];
+
+      // Map object to entries
+      for (const [learnerIdStr, data] of Object.entries(scores)) {
+        const matchedLearner = schoolLearners.find(
+          l => String(l.supabaseId) === String(learnerIdStr) || String(l.id) === String(learnerIdStr)
+        );
+        const canonicalLearnerId = matchedLearner?.supabaseId || String(learnerIdStr);
+
+        const caScoresArray = Array.isArray(data.caScores) ? data.caScores : [];
+        const hasAnyCa = caScoresArray.some(v => v !== '' && v !== null && v !== undefined);
+        const hasExamInput = data.examScore !== '' && data.examScore !== null && data.examScore !== undefined;
+
+        // Check if an existing score row already exists in Dexie (across either integer id or supabaseId)
+        const matchingLocals = await db.scores
+          .where('schoolId').equals(String(user.schoolId))
+          .filter(s =>
+            (String(s.learnerId) === String(canonicalLearnerId) ||
+             String(s.learnerId) === String(learnerIdStr) ||
+             (matchedLearner && scoreMatchesLearner(s, matchedLearner))) &&
+            Number(s.subjectId) === subjectIdNum &&
+            termsMatch(s.term, cleanTerm) &&
+            yearsMatch(s.academicYear, cleanAcademicYear)
+          )
+          .toArray();
+
+        const wasExplicitlyCleared =
+          explicitlyClearedRef.current.has(String(canonicalLearnerId)) ||
+          explicitlyClearedRef.current.has(String(learnerIdStr));
+
+        // Do not overwrite or create rows with blank inputs unless the teacher intentionally erased a score on screen
+        if (!hasAnyCa && !hasExamInput && !wasExplicitlyCleared) {
+          continue;
+        }
+
+        const examRaw = hasExamInput ? Number(data.examScore) : '';
+        const caTotal = hasAnyCa ? calculateCaTotal(caScoresArray, effectiveSettings) : 0;
+        const examTotal = hasExamInput ? calculateExamTotal(examRaw, effectiveSettings) : 0;
+        const total = (hasAnyCa || hasExamInput) ? calculateTotal(caTotal, examTotal) : 0;
+        const { grade, remark } = calculateGrade(total, effectiveSettings.gradingScale);
+
+        const entry = {
+          learnerId: canonicalLearnerId,
+          schoolId: user.schoolId,
+          classId: classIdNum,
+          subjectId: subjectIdNum,
+          caScores: caScoresArray,
+          examScore: examRaw,
+          classScore: caTotal,
+          totalScore: total,
+          grade,
+          remark,
+          isSubmitted: submitFinal,
+          termId: null,
+          term: cleanTerm,
+          academicYear: cleanAcademicYear,
+          updatedAt: now,
+          synced: false
+        };
+
+        scoreEntries.push({ entry, matchingLocals });
+
+        outboxRows.push({
+          school_id: user.schoolId,
+          learner_id: canonicalLearnerId,
+          class_id: classIdNum,
+          subject_id: subjectIdNum,
+          ca_scores: caScoresArray,
+          exam_score: hasExamInput ? Number(examRaw) : null,
+          class_score: caTotal,
+          total_score: (hasAnyCa || hasExamInput) ? total : null,
+          grade: grade || null,
+          remark: remark || null,
+          is_submitted: submitFinal,
+          academic_year: cleanAcademicYear,
+          term: cleanTerm,
+          updated_at: now,
+          ...(wasExplicitlyCleared ? { explicit_clear: true } : {})
+        });
+      }
+
+      // 1. Persist locally in Dexie and clean up any duplicate legacy rows
+      for (const { entry, matchingLocals } of scoreEntries) {
+        if (matchingLocals.length > 0) {
+          await db.scores.update(matchingLocals[0].id, entry);
+          if (matchingLocals.length > 1) {
+            await db.scores.bulkDelete(matchingLocals.slice(1).map(m => m.id));
+          }
         } else {
           await db.scores.add(entry);
         }
       }
 
+      // 2. Enqueue row-level upsert into db.outbox IMMEDIATELY (works both offline and online!)
+      if (outboxRows.length > 0) {
+        await enqueueSync(
+          'upsert',
+          'report_scores',
+          {
+            onConflict: 'school_id,learner_id,subject_id,term,academic_year',
+            groupMeta: {
+              school_id: user.schoolId,
+              class_id: classIdNum,
+              subject_id: subjectIdNum,
+              term: cleanTerm,
+              academic_year: cleanAcademicYear
+            },
+            rows: outboxRows
+          },
+          user.schoolId
+        );
+      }
+
+      explicitlyClearedRef.current.clear();
       setIsDirty(false);
       setIsBatchSubmitted(submitFinal);
 
@@ -1027,8 +972,8 @@ const ScoreEntry = () => {
               className,
               subjectId: selectedSubject,
               subjectName,
-              term: selectedTerm,
-              academicYear: selectedAcademicYear
+              term: cleanTerm,
+              academicYear: cleanAcademicYear
             }
           }));
         } catch (evtErr) {
@@ -1037,11 +982,13 @@ const ScoreEntry = () => {
       }
 
       alert(submitFinal
-        ? '✓ Scores saved and submitted successfully! Status is now Submitted.'
+        ? (navigator.onLine
+            ? '✓ Scores saved and submitted successfully! Status is now Submitted.'
+            : '✓ Scores saved & submitted offline! They are safely queued and will sync automatically when online.')
         : '✎ Scores saved as Draft successfully!'
       );
 
-      // Trigger background sync immediately if online
+      // Trigger background sweep & drain if online
       if (navigator.onLine) {
         syncUnsyncedScores().catch(err => console.warn('Failed to sync after save:', err));
       }
@@ -1191,7 +1138,8 @@ const ScoreEntry = () => {
                       return;
                     }
                     setSelectedClass(val);
-                    setIsDirty(false);
+                    explicitlyClearedRef.current.clear();
+      setIsDirty(false);
                   }}
                 >
                   <option value="">-- Select Class --</option>
@@ -1210,7 +1158,8 @@ const ScoreEntry = () => {
                       return;
                     }
                     setSelectedSubject(val);
-                    setIsDirty(false);
+                    explicitlyClearedRef.current.clear();
+      setIsDirty(false);
                   }}
                 >
                   <option value="">-- Select Subject --</option>
@@ -1335,7 +1284,7 @@ const ScoreEntry = () => {
               {displayLearners?.map((learner) => {
                 const current = (learner.supabaseId && scores[learner.supabaseId]) || (learner.id && scores[learner.id]) || {};
                 const caScoresArr = current.caScores || [];
-                const examRaw = current.examScore || '';
+                const examRaw = current.examScore !== undefined && current.examScore !== null ? current.examScore : '';
                 
                 const caScaled = calculateCaTotal(caScoresArr, settings);
                 const examScaled = calculateExamTotal(examRaw, settings);

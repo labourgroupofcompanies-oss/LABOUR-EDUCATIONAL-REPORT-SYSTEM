@@ -538,6 +538,7 @@ async function callOpenAICompatible(opts: {
   systemInstruction: string;
   history: Array<{ sender?: string; text?: string }>;
   message: string;
+  disableTools?: boolean;
 }): Promise<AIResult> {
   const messages: Array<{ role: string; content: string }> = [
     { role: "system", content: opts.systemInstruction },
@@ -552,6 +553,17 @@ async function callOpenAICompatible(opts: {
   }
   messages.push({ role: "user", content: opts.message });
 
+  const payload: Record<string, unknown> = {
+    model: opts.model,
+    messages,
+    temperature: 0.15,
+    max_tokens: 550,
+  };
+  if (!opts.disableTools) {
+    payload.tools = OPENAI_TOOLS;
+    payload.tool_choice = "auto";
+  }
+
   const res = await fetch(opts.endpoint, {
     method: "POST",
     headers: {
@@ -559,20 +571,29 @@ async function callOpenAICompatible(opts: {
       Authorization: `Bearer ${opts.apiKey}`,
     },
     signal: AbortSignal.timeout(opts.timeoutMs),
-    body: JSON.stringify({
-      model: opts.model,
-      messages,
-      tools: OPENAI_TOOLS,
-      tool_choice: "auto",
-      temperature: 0.15,
-      max_tokens: 550,
-    }),
+    body: JSON.stringify(payload),
   });
 
   const parsed = await res.json().catch(() => ({}));
   if (!res.ok) {
     const errMsg = parsed?.error?.message || parsed?.message || `HTTP ${res.status}`;
-    throw new Error(`[${opts.provider}/${opts.model}] ${errMsg}`);
+    // Groq frequently returns 400 tool_use_failed when a model emits malformed tool syntax.
+    // Retry once without tools so conversational / guidance replies still succeed.
+    if (
+      !opts.disableTools &&
+      res.status === 400 &&
+      /tool_use_failed|failed to call a function|tool call/i.test(errMsg)
+    ) {
+      console.warn(`[${opts.provider}/${opts.model}] Tool call failed, retrying without tools: ${errMsg}`);
+      return await callOpenAICompatible({ ...opts, disableTools: true });
+    }
+    const err = new Error(`[${opts.provider}/${opts.model}] ${errMsg}`) as Error & {
+      status?: number;
+      provider?: string;
+    };
+    err.status = res.status;
+    err.provider = opts.provider;
+    throw err;
   }
 
   const choice = parsed?.choices?.[0];
@@ -752,86 +773,98 @@ STRICT SECURITY & OPERATING RULES:
     const recentHistory = Array.isArray(history) ? history.slice(-4) : [];
 
     // Ordered multi-provider failover chain
-    const attempts: Array<() => Promise<AIResult>> = [];
+    const attempts: Array<{ provider: string; run: () => Promise<AIResult> }> = [];
 
     if (openaiKey) {
-      attempts.push(() =>
-        callOpenAICompatible({
-          provider: "OpenAI",
-          endpoint: "https://api.openai.com/v1/chat/completions",
-          apiKey: openaiKey,
-          model: "gpt-4o-mini",
-          timeoutMs: 11000,
-          systemInstruction,
-          history: recentHistory,
-          message,
-        })
-      );
-    }
-
-    if (groqKey) {
-      for (const groqModel of [
-        "openai/gpt-oss-20b",
-        "openai/gpt-oss-120b",
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-      ]) {
-        attempts.push(() =>
+      attempts.push({
+        provider: "OpenAI",
+        run: () =>
           callOpenAICompatible({
-            provider: "Groq",
-            endpoint: "https://api.groq.com/openai/v1/chat/completions",
-            apiKey: groqKey,
-            model: groqModel,
-            timeoutMs: 9000,
+            provider: "OpenAI",
+            endpoint: "https://api.openai.com/v1/chat/completions",
+            apiKey: openaiKey,
+            model: "gpt-4o-mini",
+            timeoutMs: 10000,
             systemInstruction,
             history: recentHistory,
             message,
-          })
-        );
+          }),
+      });
+    }
+
+    if (groqKey) {
+      // Try llama-3.3-70b-versatile first (best tool-calling & higher TPM),
+      // with tighter 6.5s timeouts so fallbacks aren't starved by the 19s budget.
+      for (const groqModel of [
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "llama-3.1-8b-instant",
+      ]) {
+        attempts.push({
+          provider: "Groq",
+          run: () =>
+            callOpenAICompatible({
+              provider: "Groq",
+              endpoint: "https://api.groq.com/openai/v1/chat/completions",
+              apiKey: groqKey,
+              model: groqModel,
+              timeoutMs: 6500,
+              systemInstruction,
+              history: recentHistory,
+              message,
+            }),
+        });
       }
     }
 
     if (mistralKey) {
-      attempts.push(() =>
-        callOpenAICompatible({
-          provider: "Mistral",
-          endpoint: "https://api.mistral.ai/v1/chat/completions",
-          apiKey: mistralKey,
-          model: "mistral-small-latest",
-          timeoutMs: 10500,
-          systemInstruction,
-          history: recentHistory,
-          message,
-        })
-      );
+      attempts.push({
+        provider: "Mistral",
+        run: () =>
+          callOpenAICompatible({
+            provider: "Mistral",
+            endpoint: "https://api.mistral.ai/v1/chat/completions",
+            apiKey: mistralKey,
+            model: "mistral-small-latest",
+            timeoutMs: 9000,
+            systemInstruction,
+            history: recentHistory,
+            message,
+          }),
+      });
     }
 
     if (geminiKey) {
       for (const geminiModel of ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]) {
-        attempts.push(() =>
-          callGemini({
-            apiKey: geminiKey,
-            model: geminiModel,
-            timeoutMs: 9500,
-            systemInstruction,
-            history: recentHistory,
-            message,
-          })
-        );
+        attempts.push({
+          provider: "Gemini",
+          run: () =>
+            callGemini({
+              apiKey: geminiKey,
+              model: geminiModel,
+              timeoutMs: 9000,
+              systemInstruction,
+              history: recentHistory,
+              message,
+            }),
+        });
       }
     }
 
     const startedAt = Date.now();
     const MAX_WALL_MS = 19000;
     const errors: string[] = [];
+    const disabledProviders = new Set<string>();
 
-    for (const runAttempt of attempts) {
+    for (const attempt of attempts) {
+      if (disabledProviders.has(attempt.provider)) continue;
       if (Date.now() - startedAt > MAX_WALL_MS) {
         errors.push("Skipped remaining fallbacks due to overall time budget");
         break;
       }
       try {
-        const result = await runAttempt();
+        const result = await attempt.run();
         return jsonResponse({
           success: true,
           reply:
@@ -846,6 +879,10 @@ STRICT SECURITY & OPERATING RULES:
       } catch (attemptErr: any) {
         const msg = attemptErr?.message || "Provider call failed";
         errors.push(msg);
+        // If the API key itself is invalid (401/403), skip other models on the same provider
+        if (attemptErr?.status === 401 || attemptErr?.status === 403) {
+          disabledProviders.add(attempt.provider);
+        }
         console.warn("[headteacher-ai] Provider attempt failed, trying next:", msg);
       }
     }

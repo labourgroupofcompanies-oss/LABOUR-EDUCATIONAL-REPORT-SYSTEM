@@ -48,6 +48,35 @@ async function cacheSchoolStaffProfiles(schoolId) {
 
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
+// ─── Online sign-in tuning ──────────────────────────────────────────────────
+const ONLINE_AUTH_TIMEOUT_MS = 15000;
+const ONLINE_AUTH_MAX_ATTEMPTS = 2;
+const NETWORK_TIMEOUT_MESSAGE = 'Network timeout (weak connection)';
+
+// True when the error means "we never got an answer from Supabase",
+// as opposed to Supabase answering with a real auth error.
+function isNetworkError(err) {
+  if (!err) return false;
+  if (err.message === NETWORK_TIMEOUT_MESSAGE) return true;
+  if (err.name === 'AuthRetryableFetchError') return true;
+  if (err.status === 0) return true;
+  return /failed to fetch|networkerror|network request failed|load failed|fetch failed/i.test(err.message || '');
+}
+
+// Refresh the locally stored offline password check for a user (merge, never wipe other fields)
+export async function updateLocalPasswordVerifier(userId, password) {
+  if (!userId || !password) return;
+  try {
+    const existing = await db.profiles.get(userId);
+    if (!existing) return;
+    const salt = existing.passwordSalt || await generateSalt();
+    const passwordHash = await hashUserPassword(password, salt);
+    await db.profiles.update(userId, { passwordHash, passwordSalt: salt });
+  } catch (err) {
+    console.warn('[AuthService] Could not refresh offline password check:', err);
+  }
+}
+
 // ─── Auth Service ────────────────────────────────────────────────────────────
 export const authService = {
   async login(email, password) {
@@ -71,20 +100,26 @@ export const authService = {
     let authError = null;
     let attemptedOnline = false;
 
-    // ── Step 1: Attempt Supabase Online Auth (with 5-second timeout failover) ──────
+    // ── Step 1: Attempt Supabase Online Auth (15s timeout, 1 retry on network errors) ──
     if (navigator.onLine) {
       attemptedOnline = true;
-      try {
-        const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error('Network timeout (weak connection)')), 5000)
-        );
-        const signInPromise = supabase.auth.signInWithPassword({ email: cleanedEmail, password });
-        const result = await Promise.race([signInPromise, timeoutPromise]);
-        authData = result.data;
-        authError = result.error;
-      } catch (networkErr) {
-        console.warn('[Auth] Supabase auth timed out or network failed. Switching to offline auth:', networkErr.message);
-        authError = networkErr;
+      for (let attempt = 1; attempt <= ONLINE_AUTH_MAX_ATTEMPTS; attempt++) {
+        try {
+          let timeoutId;
+          const timeoutPromise = new Promise((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error(NETWORK_TIMEOUT_MESSAGE)), ONLINE_AUTH_TIMEOUT_MS);
+          });
+          const signInPromise = supabase.auth.signInWithPassword({ email: cleanedEmail, password });
+          const result = await Promise.race([signInPromise, timeoutPromise]).finally(() => clearTimeout(timeoutId));
+          authData = result.data;
+          authError = result.error;
+        } catch (networkErr) {
+          authData = null;
+          authError = networkErr;
+        }
+
+        if (!authError || !isNetworkError(authError)) break;
+        console.warn(`[Auth] Network problem on sign-in attempt ${attempt}/${ONLINE_AUTH_MAX_ATTEMPTS}:`, authError.message);
       }
     }
 
@@ -208,54 +243,60 @@ export const authService = {
       }
     }
 
-    // ── Step 3: Explicit Credentials Failure when Online ────────────────────
-    if (attemptedOnline && authError && authError.message?.toLowerCase().includes('invalid login credentials')) {
-      const failRec = loginRateLimitService.recordFailedAttempt(cleanedEmail);
-      if (failRec.isLocked) {
-        throw new Error(`Account temporarily restricted: 5 failed login attempts reached. Security lockout active for another ${failRec.remainingFormatted}. Refreshing will not bypass this restriction.`);
+    // ── Step 3: Server responded with an error → it is authoritative. Never fall back to local cache. ──
+    if (attemptedOnline && authError && !isNetworkError(authError)) {
+      const code = String(authError.code || '').toLowerCase();
+      const msg = String(authError.message || '').toLowerCase();
+
+      if (code === 'invalid_credentials' || msg.includes('invalid login credentials')) {
+        const failRec = loginRateLimitService.recordFailedAttempt(cleanedEmail);
+        if (failRec.isLocked) {
+          throw new Error(`Account temporarily restricted: 5 failed login attempts reached. Security lockout active for another ${failRec.remainingFormatted}. Refreshing will not bypass this restriction.`);
+        }
+        throw new Error(`Incorrect email or password. You have ${failRec.remainingAttempts} attempt(s) remaining before security lockout.`);
       }
-      throw new Error(`Incorrect email or password. You have ${failRec.remainingAttempts} attempt(s) remaining before security lockout.`);
+
+      if (code === 'email_not_confirmed' || msg.includes('email not confirmed')) {
+        throw new Error('Your email address has not been confirmed yet. Please open the confirmation link sent to your inbox (check the spam folder too), then sign in again.');
+      }
+
+      if (authError.status === 429 || code.includes('rate_limit') || msg.includes('rate limit')) {
+        throw new Error('Too many sign-in attempts from this network. Please wait a few minutes and try again.');
+      }
+
+      if (code === 'user_banned' || msg.includes('banned')) {
+        throw new Error('This account has been disabled. Please contact your head teacher or platform support.');
+      }
+
+      if (msg.includes('database error') || (authError.status && authError.status >= 500)) {
+        throw new Error('The sign-in server could not load this account. Please contact your head teacher or platform support so the account can be repaired.');
+      }
+
+      throw new Error(`Sign-in failed: ${authError.message || 'Unknown error'}. Please try again.`);
     }
 
-    // ── Step 4: Offline / Network Error Failover — Verify against Local Hash ────
+    // ── Step 4: Offline / network failure → unlock using the credentials last verified on this device ──
     const cached = await db.profiles
       .filter(p => p.email && p.email.toLowerCase().trim() === cleanedEmail)
       .first();
 
-    if (cached) {
-      if (cached.passwordHash) {
-        const inputHash = await hashUserPassword(password, cached.passwordSalt || 'labour_edu_salt_2026');
-        if (inputHash === cached.passwordHash) {
-          loginRateLimitService.recordSuccessfulLogin(cleanedEmail);
-          return { profile: cached, isOffline: true };
-        } else {
-          const failRec = loginRateLimitService.recordFailedAttempt(cleanedEmail);
-          if (failRec.isLocked) {
-            throw new Error(`Account temporarily restricted: 5 failed login attempts reached. Security lockout active for another ${failRec.remainingFormatted}. Refreshing will not bypass this restriction.`);
-          }
-          throw new Error(`Incorrect password (offline mode). You have ${failRec.remainingAttempts} attempt(s) remaining before security lockout.`);
-        }
-      } else {
-        // No password hash recorded — require online authentication to establish credentials securely
-        throw new Error(
-          navigator.onLine
-            ? 'Authentication data is incomplete. Please try logging in again.'
-            : 'You must be online to log in to this account for the first time. Please connect to the internet and try again.'
-        );
+    const connectionHint = attemptedOnline
+      ? 'We could not reach the sign-in server (weak or no connection).'
+      : 'You are offline.';
+
+    if (cached?.passwordHash) {
+      const inputHash = await hashUserPassword(password, cached.passwordSalt || 'labour_edu_salt_2026');
+      if (inputHash === cached.passwordHash) {
+        loginRateLimitService.recordSuccessfulLogin(cleanedEmail);
+        return { profile: cached, isOffline: true };
       }
+      // Not counted as a failed attempt: the local copy may simply be out of date
+      // (e.g. password changed on another device).
+      throw new Error(`${connectionHint} This password does not match the one last used on this device. If you changed your password recently, connect to the internet and try again.`);
     }
 
-    // ── Step 5: Account Not Found Locally / Failed Authentication ───────────
-    const failRec = loginRateLimitService.recordFailedAttempt(cleanedEmail);
-    if (failRec.isLocked) {
-      throw new Error(`Account temporarily restricted: 5 failed login attempts reached. Security lockout active for another ${failRec.remainingFormatted}. Refreshing will not bypass this restriction.`);
-    }
-
-    throw new Error(
-      attemptedOnline
-        ? (authError?.message || `Login failed. You have ${failRec.remainingAttempts} attempt(s) remaining before security lockout.`)
-        : `No cached account found on this device. You have ${failRec.remainingAttempts} attempt(s) remaining.`
-    );
+    // ── Step 5: No usable offline credentials on this device ───────────────
+    throw new Error(`${connectionHint} The first sign-in on a device needs a working internet connection. Please check your connection and try again.`);
   },
 
 

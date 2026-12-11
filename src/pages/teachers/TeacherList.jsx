@@ -9,6 +9,12 @@ import { ensureAuth } from '../../lib/authUtils';
 import recycleBinService from '../../services/recycleBinService';
 import { deletionManager } from '../../services/deletionManager';
 import { resurrectionGuard } from '../../services/resurrectionGuard';
+import TeacherInviteModal, { StatusBadge } from './TeacherInviteModal';
+import {
+  fetchActivationStatuses,
+  deriveActivationStatus,
+  isActionNeeded
+} from '../../services/teacherActivationService';
 
 const getNextStaffId = (teachersList) => {
   if (!teachersList || teachersList.length === 0) return 'TCH-001';
@@ -48,7 +54,8 @@ const TeacherList = () => {
   const [isAssignModalOpen, setIsAssignModalOpen] = useState(false);
   const [selectedTeacher, setSelectedTeacher] = useState(null);
   const [newlyRegisteredTeacher, setNewlyRegisteredTeacher] = useState(null);
-  const [copiedInvite, setCopiedInvite] = useState(false);
+  const [activationStatuses, setActivationStatuses] = useState(null);
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'pending'
   
   const [newTeacher, setNewTeacher] = useState({
     fullName: '',
@@ -63,6 +70,16 @@ const TeacherList = () => {
   const { user } = useAuth();
 
   const schoolId = user?.schoolId;
+
+  const refreshActivationStatuses = React.useCallback(async () => {
+    if (!schoolId) return;
+    const map = await fetchActivationStatuses(schoolId);
+    if (map) setActivationStatuses(map);
+  }, [schoolId]);
+
+  useEffect(() => {
+    refreshActivationStatuses();
+  }, [refreshActivationStatuses]);
   const teachers = useLiveQuery(
     () => schoolId ? db.profiles.where('schoolId').equals(schoolId).and(p => p.role?.toLowerCase().trim() === 'teacher').toArray() : [], 
     [schoolId]
@@ -357,7 +374,8 @@ const TeacherList = () => {
       setNewlyRegisteredTeacher({
         fullName: newTeacher.fullName,
         staffId: newTeacher.staffId,
-        email: newTeacher.email
+        email: newTeacher.email,
+        autoGenerate: true
       });
       setNewTeacher({ fullName: '', staffId: '', email: '', role: 'teacher' });
     } catch (err) {
@@ -601,6 +619,42 @@ const TeacherList = () => {
           </button>
         </div>
 
+        {/* Status Filter Bar */}
+        {(() => {
+          const pendingCount = (teachers || []).filter(t => {
+            const st = deriveActivationStatus(activationStatuses?.get(t.email?.toLowerCase()?.trim()), t);
+            return isActionNeeded(st.key);
+          }).length;
+          return (
+            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('all')}
+                style={{
+                  padding: '6px 12px', borderRadius: '999px', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer',
+                  border: statusFilter === 'all' ? '1px solid #09090B' : '1px solid #E4E4E7',
+                  background: statusFilter === 'all' ? '#09090B' : '#FFFFFF',
+                  color: statusFilter === 'all' ? '#FFFFFF' : '#52525B'
+                }}
+              >
+                All Staff ({teachers?.length || 0})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStatusFilter('pending')}
+                style={{
+                  padding: '6px 12px', borderRadius: '999px', fontSize: '0.78rem', fontWeight: 700, cursor: 'pointer',
+                  border: statusFilter === 'pending' ? '1px solid #B45309' : '1px solid #E4E4E7',
+                  background: statusFilter === 'pending' ? '#FFFBEB' : '#FFFFFF',
+                  color: statusFilter === 'pending' ? '#B45309' : '#52525B'
+                }}
+              >
+                Needs Activation ({pendingCount})
+              </button>
+            </div>
+          );
+        })()}
+
         {/* Simple 3-Step Guide for Headteachers */}
         <div style={{
           background: '#EFF6FF',
@@ -626,13 +680,21 @@ const TeacherList = () => {
                 <tr>
                   <th style={{ padding: '0.85rem 1.25rem' }}>Staff ID</th>
                   <th style={{ padding: '0.85rem 1.25rem' }}>Full Name &amp; Classes</th>
+                  <th style={{ padding: '0.85rem 1.25rem' }}>Portal Status</th>
                   <th style={{ padding: '0.85rem 1.25rem' }}>Email</th>
                   <th style={{ padding: '0.85rem 1.25rem', textAlign: 'right' }}>Actions</th>
                 </tr>
               </thead>
               <tbody style={{ fontSize: '0.85rem' }}>
-                {teachers?.length > 0 ? teachers.map((teacher) => {
+                {(() => {
+                  const visibleTeachers = (teachers || []).filter(t => {
+                    if (statusFilter !== 'pending') return true;
+                    const st = deriveActivationStatus(activationStatuses?.get(t.email?.toLowerCase()?.trim()), t);
+                    return isActionNeeded(st.key);
+                  });
+                  return visibleTeachers.length > 0 ? visibleTeachers.map((teacher) => {
                   const teacherAssignCount = allAssignments?.filter(a => a.teacherId === teacher.id).length || 0;
+                  const teacherStatus = deriveActivationStatus(activationStatuses?.get(teacher.email?.toLowerCase()?.trim()), teacher);
                   return (
                     <tr key={teacher.id} style={{ borderBottom: '1px solid #F4F4F5' }}>
                       <td style={{ padding: '0.85rem 1.25rem' }}>
@@ -656,6 +718,14 @@ const TeacherList = () => {
                           )}
                         </div>
                       </td>
+                      <td style={{ padding: '0.85rem 1.25rem' }}>
+                        <StatusBadge status={teacherStatus} />
+                        {teacherStatus.lastSignIn && (
+                          <div style={{ fontSize: '0.7rem', color: '#71717A', marginTop: '3px' }}>
+                            Last seen {new Date(teacherStatus.lastSignIn).toLocaleDateString()}
+                          </div>
+                        )}
+                      </td>
                       <td style={{ padding: '0.85rem 1.25rem', color: '#52525B', fontSize: '0.82rem' }}>
                         {teacher.email}
                       </td>
@@ -675,7 +745,7 @@ const TeacherList = () => {
                             onClick={() => setNewlyRegisteredTeacher(teacher)}
                           >
                             <i className="fab fa-whatsapp"></i>
-                            <span>Send Login</span>
+                            <span>{teacherStatus.key === 'active' ? 'Portal Access' : 'Send Invite'}</span>
                           </button>
                           <button
                             type="button"
@@ -692,16 +762,23 @@ const TeacherList = () => {
                   );
                 }) : (
                   <tr>
-                    <td colSpan="4" style={{ textAlign: 'center', padding: '2.75rem 1.5rem', color: '#71717A' }}>
-                      <div style={{ fontWeight: 700, color: '#09090B', marginBottom: '0.4rem' }}>No teachers registered yet</div>
-                      <div style={{ fontSize: '0.82rem', marginBottom: '1rem' }}>Add your first teacher so they can start entering student scores.</div>
-                      <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
-                        <i className="fas fa-user-plus"></i>
-                        <span>Register Your First Teacher</span>
-                      </button>
+                    <td colSpan="5" style={{ textAlign: 'center', padding: '2.75rem 1.5rem', color: '#71717A' }}>
+                      {statusFilter === 'pending' && (teachers?.length || 0) > 0 ? (
+                        <div style={{ fontWeight: 700, color: '#059669' }}>All registered teachers are active!</div>
+                      ) : (
+                        <>
+                          <div style={{ fontWeight: 700, color: '#09090B', marginBottom: '0.4rem' }}>No teachers registered yet</div>
+                          <div style={{ fontSize: '0.82rem', marginBottom: '1rem' }}>Add your first teacher so they can start entering student scores.</div>
+                          <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
+                            <i className="fas fa-user-plus"></i>
+                            <span>Register Your First Teacher</span>
+                          </button>
+                        </>
+                      )}
                     </td>
                   </tr>
-                )}
+                );
+                })()}
               </tbody>
             </table>
           </div>
@@ -709,8 +786,15 @@ const TeacherList = () => {
 
         {/* Phone & Tablet Card View (<= 900px) */}
         <div className="teachers-mobile-cards" data-tour="teachers-roster-mobile">
-          {teachers?.length > 0 ? teachers.map((teacher) => {
+          {(() => {
+            const visibleTeachers = (teachers || []).filter(t => {
+              if (statusFilter !== 'pending') return true;
+              const st = deriveActivationStatus(activationStatuses?.get(t.email?.toLowerCase()?.trim()), t);
+              return isActionNeeded(st.key);
+            });
+            return visibleTeachers.length > 0 ? visibleTeachers.map((teacher) => {
             const teacherAssignCount = allAssignments?.filter(a => a.teacherId === teacher.id).length || 0;
+            const teacherStatus = deriveActivationStatus(activationStatuses?.get(teacher.email?.toLowerCase()?.trim()), teacher);
             return (
               <div
                 key={teacher.id}
@@ -735,7 +819,8 @@ const TeacherList = () => {
                   </span>
                 </div>
 
-                <div style={{ fontSize: '0.78rem' }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', alignItems: 'center', fontSize: '0.78rem' }}>
+                  <StatusBadge status={teacherStatus} />
                   {teacherAssignCount === 0 ? (
                     <span style={{ display: 'inline-flex', alignItems: 'center', gap: '5px', background: '#FFFBEB', color: '#B45309', border: '1px solid #FDE68A', padding: '3px 9px', borderRadius: '999px', fontWeight: 700 }}>
                       <i className="fas fa-exclamation-circle"></i>
@@ -766,7 +851,7 @@ const TeacherList = () => {
                     onClick={() => setNewlyRegisteredTeacher(teacher)}
                   >
                     <i className="fab fa-whatsapp"></i>
-                    <span>Send Login</span>
+                    <span>{teacherStatus.key === 'active' ? 'Portal Access' : 'Send Invite'}</span>
                   </button>
                   <button
                     type="button"
@@ -782,14 +867,21 @@ const TeacherList = () => {
             );
           }) : (
             <div style={{ background: '#FFFFFF', border: '1px dashed #D4D4D8', borderRadius: '14px', padding: '2rem 1.25rem', textAlign: 'center' }}>
-              <div style={{ fontWeight: 800, color: '#09090B', marginBottom: '0.35rem' }}>No teachers registered yet</div>
-              <div style={{ fontSize: '0.82rem', color: '#71717A', marginBottom: '1rem' }}>Tap below to add your first teacher account.</div>
-              <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
-                <i className="fas fa-user-plus"></i>
-                <span>Register Your First Teacher</span>
-              </button>
+              {statusFilter === 'pending' && (teachers?.length || 0) > 0 ? (
+                <div style={{ fontWeight: 800, color: '#059669' }}>All registered teachers are active!</div>
+              ) : (
+                <>
+                  <div style={{ fontWeight: 800, color: '#09090B', marginBottom: '0.35rem' }}>No teachers registered yet</div>
+                  <div style={{ fontSize: '0.82rem', color: '#71717A', marginBottom: '1rem' }}>Tap below to add your first teacher account.</div>
+                  <button type="button" className="btn-register-teacher" onClick={() => setIsModalOpen(true)}>
+                    <i className="fas fa-user-plus"></i>
+                    <span>Register Your First Teacher</span>
+                  </button>
+                </>
+              )}
             </div>
-          )}
+          );
+          })()}
         </div>
       </div>
 
@@ -848,140 +940,16 @@ const TeacherList = () => {
 
         {/* Modal for Teacher Registration Success & Quick Invite */}
         {newlyRegisteredTeacher && (
-          <div className="modal-backdrop" onClick={e => e.target === e.currentTarget && setNewlyRegisteredTeacher(null)}>
-            <div className="modal-box fade-in" style={{ maxWidth: '460px', textAlign: 'center', padding: '1.75rem 1.5rem', borderRadius: '16px', border: '1px solid #E4E4E7' }}>
-              <div style={{ width: '44px', height: '44px', borderRadius: '10px', background: '#F4F4F5', color: '#09090B', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: '1.2rem', margin: '0 auto 1rem', border: '1px solid #E4E4E7' }}>
-                <i className="fas fa-envelope-open-text"></i>
-              </div>
-              <h3 style={{ margin: '0 0 6px', color: '#09090B', fontSize: '1.15rem', fontWeight: 700 }}>Teacher Portal Access</h3>
-              <p style={{ margin: '0 0 1.25rem', fontSize: '0.82rem', color: '#71717A' }}>
-                Send invitation to <strong>{newlyRegisteredTeacher.fullName}</strong> to activate their account.
-              </p>
-
-              {/* Email & Staff ID Credentials Box */}
-              <div style={{ background: '#FAFAFA', border: '1px solid #E4E4E7', borderRadius: '10px', padding: '1rem', marginBottom: '1.25rem', textAlign: 'left' }}>
-                <div style={{ marginBottom: '0.65rem' }}>
-                  <div style={{ fontSize: '0.7rem', color: '#71717A', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.04em' }}>Registered Email</div>
-                  <div style={{ fontSize: '1rem', fontWeight: 700, color: '#09090B', marginTop: '2px', wordBreak: 'break-all' }}>
-                    {newlyRegisteredTeacher.email}
-                  </div>
-                </div>
-
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #E4E4E7', paddingTop: '0.65rem' }}>
-                  <div>
-                    <span style={{ fontSize: '0.7rem', color: '#71717A', fontWeight: 700, textTransform: 'uppercase' }}>Staff ID: </span>
-                    <strong style={{ fontSize: '0.9rem', color: '#09090B' }}>{newlyRegisteredTeacher.staffId || '—'}</strong>
-                  </div>
-                  <span style={{ fontSize: '0.72rem', color: '#09090B', fontWeight: 600, background: '#F4F4F5', border: '1px solid #E4E4E7', padding: '2px 8px', borderRadius: '4px' }}>Ready to Claim</span>
-                </div>
-              </div>
-
-              {/* Action Buttons */}
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                {/* 1. Direct WhatsApp Share */}
-                {(() => {
-                  const teacherName = newlyRegisteredTeacher.fullName || 'Teacher';
-                  const schoolTitle = currentSchool?.name || 'our school';
-                  const portalUrl = `${window.location.origin}/login`;
-                  
-                  const humanMessage = 
-`Hello ${teacherName},
-
-You have been successfully added to the teaching staff portal for *${schoolTitle}*.
-
-Here are your portal details:
-• Staff ID: *${newlyRegisteredTeacher.staffId || '—'}*
-• Registered Email: *${newlyRegisteredTeacher.email}*
-
-To get started and set up your account:
-1. Open the portal: ${portalUrl}
-2. Tap *"Claim / Activate Teacher Account"*
-3. Enter your email (*${newlyRegisteredTeacher.email}*) to create your password
-
-Once signed in, you will be able to view your assigned classes and record continuous assessment and exam scores.
-
-If you encounter any difficulty signing in, please let school administration know. Welcome on board!`;
-
-                  return (
-                    <a
-                      href={`https://api.whatsapp.com/send?text=${encodeURIComponent(humanMessage)}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="btn"
-                      style={{ width: '100%', height: '38px', borderRadius: '8px', fontSize: '0.82rem', fontWeight: 600, background: '#09090B', color: '#FFFFFF', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '8px', textDecoration: 'none', border: '1px solid #09090B', boxSizing: 'border-box' }}
-                    >
-                      <i className="fab fa-whatsapp" style={{ fontSize: '0.95rem' }}></i>
-                      <span>Send Invite on WhatsApp</span>
-                    </a>
-                  );
-                })()}
-
-                {/* 2. Copy Full Message */}
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%', height: '36px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 600, background: '#FFFFFF', color: '#09090B', border: '1px solid #E4E4E7', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer', boxSizing: 'border-box' }}
-                  onClick={() => {
-                    const teacherName = newlyRegisteredTeacher.fullName || 'Teacher';
-                    const schoolTitle = currentSchool?.name || 'our school';
-                    const portalUrl = `${window.location.origin}/login`;
-                    
-                    const inviteText = 
-`Hello ${teacherName},
-
-You have been successfully added to the teaching staff portal for *${schoolTitle}*.
-
-Here are your portal details:
-• Staff ID: *${newlyRegisteredTeacher.staffId || '—'}*
-• Registered Email: *${newlyRegisteredTeacher.email}*
-
-To get started and set up your account:
-1. Open the portal: ${portalUrl}
-2. Tap "Claim / Activate Teacher Account"
-3. Enter your email (${newlyRegisteredTeacher.email}) to create your password
-
-Once signed in, you will be able to view your assigned classes and record continuous assessment and exam scores.
-
-If you encounter any difficulty signing in, please let school administration know. Welcome on board!`;
-
-                    navigator.clipboard.writeText(inviteText);
-                    setCopiedInvite('full');
-                    setTimeout(() => setCopiedInvite(false), 2500);
-                  }}
-                >
-                  <i className={`fas ${copiedInvite === 'full' ? 'fa-check' : 'fa-copy'}`}></i>
-                  <span>{copiedInvite === 'full' ? 'Invitation Text Copied!' : 'Copy Full Invite Message'}</span>
-                </button>
-
-                {/* 3. Copy Email Only */}
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%', height: '36px', borderRadius: '8px', fontSize: '0.8rem', fontWeight: 600, background: '#FAFAFA', color: '#52525B', border: '1px solid #E4E4E7', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', cursor: 'pointer', boxSizing: 'border-box' }}
-                  onClick={() => {
-                    navigator.clipboard.writeText(newlyRegisteredTeacher.email);
-                    setCopiedInvite('email');
-                    setTimeout(() => setCopiedInvite(false), 2500);
-                  }}
-                >
-                  <i className={`fas ${copiedInvite === 'email' ? 'fa-check' : 'fa-envelope'}`}></i>
-                  <span>{copiedInvite === 'email' ? 'Email Copied!' : 'Copy Email Address'}</span>
-                </button>
-
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%', padding: '0.5rem', background: 'transparent', border: 'none', color: '#71717A', fontWeight: 600, fontSize: '0.82rem', cursor: 'pointer', marginTop: '2px' }}
-                  onClick={() => {
-                    setNewlyRegisteredTeacher(null);
-                    setCopiedInvite(false);
-                  }}
-                >
-                  Close
-                </button>
-              </div>
-            </div>
-          </div>
+          <TeacherInviteModal
+            teacher={newlyRegisteredTeacher}
+            status={deriveActivationStatus(activationStatuses?.get(newlyRegisteredTeacher.email?.toLowerCase()?.trim()), newlyRegisteredTeacher)}
+            schoolId={schoolId}
+            schoolName={currentSchool?.name}
+            onClose={(changed) => {
+              setNewlyRegisteredTeacher(null);
+              if (changed) refreshActivationStatuses();
+            }}
+          />
         )}
 
         {/* Modal for Teacher Assignments */}

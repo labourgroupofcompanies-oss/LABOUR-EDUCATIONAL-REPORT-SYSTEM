@@ -23,6 +23,42 @@ import { db } from '../lib/db';
 import { supabase } from '../lib/supabase';
 import { downloadImageAsBlob } from '../utils/imageUtils';
 import { resurrectionGuard } from './resurrectionGuard';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  termsMatch,
+  yearsMatch,
+  shouldCloudOverwriteLocal
+} from '../utils/scoreKeyUtils';
+
+/**
+ * Fetches all rows from a Supabase PostgREST query using `.range()` pagination
+ * so queries never silently truncate at PostgREST's 1,000-row default limit.
+ *
+ * @param {() => any} buildQuery - Factory returning a fresh Supabase query builder
+ * @param {number} pageSize      - Rows per page (default 1000)
+ * @returns {Promise<{ data: any[] | null, error: any, isComplete: boolean }>}
+ */
+export async function fetchAllPaginated(buildQuery, pageSize = 1000) {
+  const allRows = [];
+  let from = 0;
+  const MAX_PAGES = 50; // up to 50,000 rows safety ceiling
+
+  for (let page = 0; page < MAX_PAGES; page++) {
+    const { data, error } = await buildQuery().range(from, from + pageSize - 1);
+    if (error) {
+      return { data: null, error, isComplete: false };
+    }
+    const batch = Array.isArray(data) ? data : [];
+    allRows.push(...batch);
+    if (batch.length < pageSize) {
+      return { data: allRows, error: null, isComplete: true };
+    }
+    from += pageSize;
+  }
+
+  return { data: allRows, error: null, isComplete: true };
+}
 
 // ─── Polling interval ─────────────────────────────────────────────────────────
 // 45 seconds — short enough to feel live across multiple devices,
@@ -321,14 +357,21 @@ async function runAdminSync(user) {
 
   // ── 3. Class-Subject Mappings ────────────────────────────────────────────────
   try {
-    const { data: classSubsData, error } = await supabase
-      .from('report_class_subjects').select('*').eq('school_id', schoolId);
+    const { data: classSubsData, error, isComplete: csComplete } = await fetchAllPaginated(() =>
+      supabase.from('report_class_subjects').select('*').eq('school_id', schoolId)
+    );
 
     if (!error && classSubsData) {
       const existing = await db.classSubjects.where('schoolId').equals(schoolId).toArray();
       const remoteIds = new Set(classSubsData.map(cs => cs.id));
+      const pendingCsOutbox = await db.outbox
+        .filter(o => o.table === 'report_class_subjects' && (o.status === 'pending' || o.status === 'processing'))
+        .count();
 
-      // 1. Remove mappings no longer in remote or marked deleted
+      // Guard against empty-response RLS blips wiping all local classSubjects
+      const allowRemoteAbsencePurge = csComplete && pendingCsOutbox === 0 && (classSubsData.length > 0 || existing.length <= 1);
+
+      // 1. Remove mappings explicitly tombstoned or confirmed deleted on remote
       for (const e of existing) {
         if (resurrectionGuard.isDeleted('class_subject', e.id, e.supabaseId) ||
             resurrectionGuard.isDeleted('class', e.classId) ||
@@ -336,7 +379,8 @@ async function runAdminSync(user) {
           await db.classSubjects.delete(e.id);
           continue;
         }
-        if (e.supabaseId && !remoteIds.has(e.supabaseId)) {
+        if (e.synced === false) continue;
+        if (allowRemoteAbsencePurge && e.supabaseId && !remoteIds.has(e.supabaseId)) {
           await db.classSubjects.delete(e.id);
         }
       }
@@ -500,8 +544,9 @@ async function runAdminSync(user) {
 
   // ── 5. Learners ──────────────────────────────────────────────────────────────
   try {
-    const { data: rawRemoteLearners, error } = await supabase
-      .from('report_learners').select('*').eq('school_id', schoolId);
+    const { data: rawRemoteLearners, error, isComplete: learnersPullComplete } = await fetchAllPaginated(() =>
+      supabase.from('report_learners').select('*').eq('school_id', schoolId)
+    );
 
     if (!error && rawRemoteLearners) {
       // 1. Deduplicate remote learners from Supabase (preventing cloud duplicate rows from oscillating local records)
@@ -610,16 +655,17 @@ async function runAdminSync(user) {
       // Merge and re-link scores/summaries for duplicate locals
       for (const item of duplicateLocalsToDelete) {
         if (item.duplicateId && item.primaryId) {
-          console.log(`[SyncDown] Merging duplicate local learner ${item.duplicateRecord?.fullName} (${item.duplicateId} → ${item.primaryId})`);
+          const canonicalTargetLearnerId = item.primaryRecord?.supabaseId || item.primaryId;
+          console.log(`[SyncDown] Merging duplicate local learner ${item.duplicateRecord?.fullName} (${item.duplicateId} → ${canonicalTargetLearnerId})`);
           // Re-link scores
           const scoresToRelink = await db.scores.filter(s => String(s.learnerId) === String(item.duplicateId)).toArray();
           for (const sc of scoresToRelink) {
-            await db.scores.update(sc.id, { learnerId: item.primaryId });
+            await db.scores.update(sc.id, { learnerId: canonicalTargetLearnerId });
           }
           // Re-link report summaries
           const summariesToRelink = await db.reportSummaries.filter(sm => String(sm.learnerId) === String(item.duplicateId)).toArray();
           for (const sm of summariesToRelink) {
-            await db.reportSummaries.update(sm.id, { learnerId: item.primaryId });
+            await db.reportSummaries.update(sm.id, { learnerId: canonicalTargetLearnerId });
           }
           // Delete duplicate
           await db.learners.delete(item.duplicateId);
@@ -634,20 +680,33 @@ async function runAdminSync(user) {
       ).toArray();
 
       // 3. Safe Cleanup pass — remove records that were explicitly deleted on cloud
-      // NEVER delete records that are unsynced, pending outbox, or without supabaseId
+      // NEVER delete records on an incomplete/truncated pull, on an empty-RLS blip, or if unsynced scores exist!
+      const allowLearnerPurge = learnersPullComplete && (remoteLearners.length > 0 || remainingLocal.length <= 1);
       for (const l of remainingLocal) {
         const cleanReg = l.regNumber ? String(l.regNumber).trim().toUpperCase() : '';
-        const isLocallyPending = pendingPayloads.includes(String(l.regNumber)) || 
+        const isLocallyPending = !l.synced ||
+                                 pendingPayloads.includes(String(l.regNumber)) ||
                                  pendingPayloads.includes(String(l.fullName)) ||
                                  (l.supabaseId && pendingPayloads.includes(String(l.supabaseId)));
 
-        const existsOnRemote = (l.supabaseId && remoteSupabaseIds.has(l.supabaseId)) || 
+        const existsOnRemote = (l.supabaseId && remoteSupabaseIds.has(l.supabaseId)) ||
                                (cleanReg && remoteRegNumbers.has(cleanReg));
 
-        // Only purge if record was previously synced to cloud (has supabaseId) AND is confirmed gone from remote AND is not pending
-        if (!existsOnRemote && !isLocallyPending && l.supabaseId && l.synced) {
+        const explicitlyDeleted = resurrectionGuard.isDeleted('learner', l.id, l.supabaseId) ||
+                                  (cleanReg && resurrectionGuard.isDeleted('learner', l.supabaseId, cleanReg));
+
+        if (!existsOnRemote && !isLocallyPending && l.supabaseId && l.synced && (allowLearnerPurge || explicitlyDeleted)) {
+          // Never destroy unsynced local scores belonging to this learner
+          const hasUnsyncedScores = await db.scores
+            .filter(s => s.synced === false && (String(s.learnerId) === String(l.id) || String(s.learnerId) === String(l.supabaseId)))
+            .count();
+          if (hasUnsyncedScores > 0) {
+            console.warn(`[SyncDown] Skipping purge of learner ${l.fullName} — has ${hasUnsyncedScores} unsynced local score(s).`);
+            continue;
+          }
+
           console.log(`[SyncDown] Purging deleted learner from portal: ${l.fullName} (${l.regNumber || l.id})`);
-          
+
           await db.scores
             .filter(s => String(s.learnerId) === String(l.id) || String(s.learnerId) === String(l.supabaseId))
             .delete();
@@ -782,104 +841,146 @@ async function runAdminSync(user) {
     }
   } catch (err) { console.error('[SyncDown] Learners sync failed:', err); }
 
-  // ── 6. Scores (Automated Data Pruning & Archiving) ───────────────────────────
+  // ── 6. Scores (Paginated Pull + Dirty Guard + Safe Year Pruning) ─────────────
   try {
     const school = await db.schools.get(schoolId);
-    const currentYear = school?.currentAcademicYear;
-    let allowedYears = [];
-    let query = supabase.from('report_scores').select('*').eq('school_id', schoolId);
-    
+    const currentYear = normalizeAcademicYear(school?.currentAcademicYear);
+    const allowedYears = [];
+
     if (currentYear) {
       allowedYears.push(currentYear);
       const parts = currentYear.split('/');
-      if (parts.length === 2) {
-        allowedYears.push(`${parseInt(parts[0]) - 1}/${parseInt(parts[1]) - 1}`);
+      if (parts.length === 2 && !Number.isNaN(parseInt(parts[0], 10)) && !Number.isNaN(parseInt(parts[1], 10))) {
+        allowedYears.push(`${parseInt(parts[0], 10) - 1}/${parseInt(parts[1], 10) - 1}`);
       }
-      query = query.in('academic_year', allowedYears);
     }
 
-    const { data: cloudScores, error } = await query;
+    const { data: cloudScores, error } = await fetchAllPaginated(() => {
+      let q = supabase.from('report_scores').select('*').eq('school_id', schoolId);
+      if (allowedYears.length > 0) {
+        q = q.in('academic_year', allowedYears);
+      }
+      return q;
+    });
 
     if (cloudScores && !error) {
+      // Preload local learners & pending score outbox payloads once to avoid O(N^2) IndexedDB scans
+      const [schoolLearners, pendingScoreOutbox] = await Promise.all([
+        db.learners.filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)).toArray(),
+        db.outbox.where('status').anyOf(['pending', 'processing', 'failed']).filter(o => o.table === 'report_scores').toArray()
+      ]);
+
+      const localIdByUuid = new Map();
+      for (const l of schoolLearners) {
+        if (l.supabaseId && l.id !== undefined) {
+          localIdByUuid.set(String(l.supabaseId), String(l.id));
+        }
+      }
+      const outboxPayloadsBlob = pendingScoreOutbox.map(o => o.payload || '').join(' ');
+
       for (const cs of cloudScores) {
-        const existing = await db.scores
-          .where('learnerId').equals(cs.learner_id)
+        if (!cs?.learner_id || !cs?.subject_id) continue;
+        const altLocalId = localIdByUuid.get(String(cs.learner_id));
+
+        const matchingLocals = await db.scores
+          .where('schoolId').equals(String(schoolId))
           .filter(s =>
-            s.classId === cs.class_id && s.subjectId === cs.subject_id &&
-            s.term === cs.term && s.academicYear === cs.academic_year
+            (String(s.learnerId) === String(cs.learner_id) || (altLocalId && String(s.learnerId) === altLocalId)) &&
+            Number(s.subjectId) === Number(cs.subject_id) &&
+            termsMatch(s.term, cs.term) &&
+            yearsMatch(s.academicYear, cs.academic_year)
           )
-          .first();
+          .toArray();
+
+        const existing = matchingLocals[0] || null;
+        const anyLocalUnsynced = matchingLocals.some(m => m.synced === false);
+        const hasPendingOutbox = anyLocalUnsynced || (
+          pendingScoreOutbox.length > 0 &&
+          outboxPayloadsBlob.includes(String(cs.learner_id)) &&
+          outboxPayloadsBlob.includes(String(cs.subject_id))
+        );
 
         const entry = {
-          learnerId: cs.learner_id, classId: cs.class_id, subjectId: cs.subject_id,
-          caScores: cs.ca_scores || [], examScore: cs.exam_score !== null ? cs.exam_score : '',
-          classScore: cs.class_score || 0, totalScore: cs.total_score || 0,
-          grade: cs.grade || '', remark: cs.remark || '',
-          isSubmitted: cs.is_submitted || false, termId: null,
-          term: cs.term || '', academicYear: cs.academic_year || '',
-          schoolId: cs.school_id, updatedAt: cs.updated_at,
-          synced: true // Mark as synced since this came from the cloud
+          learnerId: cs.learner_id,
+          classId: cs.class_id,
+          subjectId: cs.subject_id,
+          caScores: cs.ca_scores || [],
+          examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+          classScore: cs.class_score ?? 0,
+          totalScore: cs.total_score ?? 0,
+          grade: cs.grade || '',
+          remark: cs.remark || '',
+          isSubmitted: cs.is_submitted || false,
+          termId: null,
+          term: normalizeTerm(cs.term),
+          academicYear: normalizeAcademicYear(cs.academic_year),
+          schoolId: cs.school_id,
+          updatedAt: cs.updated_at,
+          synced: true
         };
 
         if (!existing) {
           await db.scores.add(entry);
-        } else if (hasChanged(existing, entry, ['examScore', 'classScore', 'totalScore', 'grade', 'remark', 'isSubmitted', 'updatedAt', 'caScores'])) {
-          // Only update if cloud is newer and no pending local edits in the outbox
-          const hasPendingOutbox = await db.outbox
-            .filter(o => o.table === 'report_scores' && (o.status === 'pending' || o.status === 'processing') &&
-              o.payload.includes(cs.learner_id) && o.payload.includes(String(cs.class_id)) &&
-              o.payload.includes(String(cs.subject_id)))
-            .first();
-          if (!hasPendingOutbox) {
-            await db.scores.update(existing.id, entry);
+        } else if (shouldCloudOverwriteLocal(existing, cs, hasPendingOutbox)) {
+          await db.scores.update(existing.id, entry);
+          if (matchingLocals.length > 1) {
+            await db.scores.bulkDelete(matchingLocals.slice(1).map(m => m.id));
           }
         }
       }
 
-      // Prune local scores older than allowed years
-      // SAFETY: Only prune if we have a valid currentYear AND allowedYears is populated,
-      // and never delete scores that haven't been synced to the cloud yet.
-      if (currentYear && currentYear.trim() !== '' && allowedYears.length > 0) {
+      // Prune local scores older than allowed years (never prune unsynced scores)
+      if (currentYear && allowedYears.length > 0) {
         await db.scores
           .where('schoolId').equals(schoolId)
-          .filter(s => !allowedYears.includes(s.academicYear) && s.synced !== false)
+          .filter(s => s.synced !== false && s.academicYear && !allowedYears.some(ay => yearsMatch(s.academicYear, ay)))
           .delete();
-        console.log(`[SyncDown] Pruned local scores older than:`, allowedYears);
       }
     }
   } catch (err) { console.error('[SyncDown] Scores sync failed:', err); }
 
-  // ── 6b. Report Summaries (Automated Data Pruning & Archiving) ────────────────
+  // ── 6b. Report Summaries (Paginated Pull + Dirty Guard) ─────────────────────
   try {
     const school = await db.schools.get(schoolId);
-    const currentYear = school?.currentAcademicYear;
-    let allowedYears = [];
-    let query = supabase.from('report_summaries').select('*').eq('school_id', schoolId);
-    
+    const currentYear = normalizeAcademicYear(school?.currentAcademicYear);
+    const allowedYears = [];
+
     if (currentYear) {
       allowedYears.push(currentYear);
       const parts = currentYear.split('/');
-      if (parts.length === 2) {
-        allowedYears.push(`${parseInt(parts[0]) - 1}/${parseInt(parts[1]) - 1}`);
+      if (parts.length === 2 && !Number.isNaN(parseInt(parts[0], 10)) && !Number.isNaN(parseInt(parts[1], 10))) {
+        allowedYears.push(`${parseInt(parts[0], 10) - 1}/${parseInt(parts[1], 10) - 1}`);
       }
-      query = query.in('academic_year', allowedYears);
     }
 
-    const { data: cloudSummaries, error } = await query;
+    const { data: cloudSummaries, error } = await fetchAllPaginated(() => {
+      let q = supabase.from('report_summaries').select('*').eq('school_id', schoolId);
+      if (allowedYears.length > 0) {
+        q = q.in('academic_year', allowedYears);
+      }
+      return q;
+    });
 
     if (cloudSummaries && !error) {
       for (const rs of cloudSummaries) {
         const existing = await db.reportSummaries
           .where('learnerId').equals(rs.learner_id)
-          .filter(s => s.academicYear === rs.academic_year && s.term === rs.term)
+          .filter(s => yearsMatch(s.academicYear, rs.academic_year) && termsMatch(s.term, rs.term))
           .first();
+
+        if (existing && existing.synced === false) {
+          if (rs.id && existing.supabaseId !== rs.id) {
+            await db.reportSummaries.update(existing.id, { supabaseId: rs.id });
+          }
+          continue;
+        }
 
         const entry = {
           schoolId: rs.school_id,
           learnerId: rs.learner_id,
           classId: rs.class_id,
-          academicYear: rs.academic_year,
-          term: rs.term,
+          academicYear: normalizeAcademicYear(rs.academic_year),
+          term: normalizeTerm(rs.term),
           attendancePresent: rs.attendance_present,
           attendanceTotal: rs.attendance_total,
           conduct: rs.conduct,
@@ -895,6 +996,7 @@ async function runAdminSync(user) {
           classRank: rs.class_rank ?? null,
           totalGraded: rs.total_graded ?? 0,
           promotionStatus: rs.promotion_status || 'pending',
+          updatedAt: rs.updated_at,
           synced: true,
           supabaseId: rs.id
         };
@@ -1265,19 +1367,20 @@ async function runParentSync({ parent, schoolId, activeSibling, siblings }) {
         const existing = await db.scores
           .where('learnerId').equals(cs.learner_id)
           .filter(s =>
-            s.classId === cs.class_id && s.subjectId === cs.subject_id &&
-            s.term === cs.term && s.academicYear === cs.academic_year
+            Number(s.subjectId) === Number(cs.subject_id) &&
+            termsMatch(s.term, cs.term) &&
+            yearsMatch(s.academicYear, cs.academic_year)
           )
           .first();
 
         const entry = {
           learnerId: cs.learner_id, schoolId: cs.school_id, classId: cs.class_id, subjectId: cs.subject_id,
-          caScores: cs.ca_scores || [], examScore: cs.exam_score || '',
-          classScore: cs.class_score || 0, totalScore: cs.total_score || 0,
+          caScores: cs.ca_scores || [], examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+          classScore: cs.class_score ?? 0, totalScore: cs.total_score ?? 0,
           grade: cs.grade || '', remark: cs.remark || '',
           isSubmitted: cs.is_submitted || false, termId: null,
-          term: cs.term || '', academicYear: cs.academic_year || '',
-          updatedAt: cs.updated_at
+          term: normalizeTerm(cs.term), academicYear: normalizeAcademicYear(cs.academic_year),
+          updatedAt: cs.updated_at, synced: true
         };
 
         if (!existing) {

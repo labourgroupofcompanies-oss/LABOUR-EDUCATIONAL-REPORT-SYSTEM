@@ -15,6 +15,19 @@ import { filterSubjectsForLearner, getLanguageLabel, formatSubjectNameForLearner
 import { getNextClassForPromotion, formatPromotionDecision } from '../../utils/promotionUtils';
 import ClassBroadsheetModal from '../../components/reports/ClassBroadsheetModal';
 import WriteReportModal from '../../components/reports/WriteReportModal';
+import { fetchAllPaginated } from '../../services/syncDown';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  termsMatch,
+  yearsMatch,
+  scoreMatchesLearner,
+  shouldCloudOverwriteLocal,
+  mergeScoreRecords,
+  resolveEffectiveSubjectList,
+  resolveScoreCardNumbers,
+  toEpochMs
+} from '../../utils/scoreKeyUtils';
 
 // ─── Pure helpers ─────────────────────────────────────────────────────────────
 const DEFAULT_GRADING_SCALE = [
@@ -1086,12 +1099,23 @@ const Reports = () => {
     }
     return headteacherProfile.signatureUrl || headteacherProfile.signature_url || null;
   }, [headteacherProfile]);
-  const globalSettings     = useLiveQuery(() => db.settings.get('global'), []);
+  const globalSettings     = useLiveQuery(
+    async () => {
+      if (schoolId) {
+        const bySchool = await db.settings.get(schoolId);
+        if (bySchool) return bySchool;
+      }
+      return await db.settings.get('global');
+    },
+    [schoolId]
+  );
   const schoolInfo         = useLiveQuery(
     () => user?.schoolId ? db.schools.get(user.schoolId) : null, [user]
   );
-
-
+  const academicYearsList  = useLiveQuery(
+    () => schoolId ? db.academicYears.where('schoolId').equals(schoolId).toArray() : [],
+    [schoolId]
+  );
 
   const localScores = useLiveQuery(
     () => schoolId ? db.scores.where('schoolId').equals(schoolId).toArray() : [],
@@ -1100,28 +1124,35 @@ const Reports = () => {
   const [cloudScores, setCloudScores] = useState([]);
   const [cloudScoresLoading, setCloudScoresLoading] = useState(false);
 
-  // Reset cloud scores immediately when selection changes to prevent stale data from
-  // a previous class/term/year bleeding into the new selection's report cards.
+  // Reset cloud scores immediately when term/year changes to prevent stale data bleeding across terms
   useEffect(() => {
     setCloudScores([]);
-  }, [selectedClass, academicYear, selectedTerm]);
+  }, [academicYear, selectedTerm]);
 
-  // Fetch directly from cloud to ensure Reports always use the latest teacher inputs
+  // Fetch paginated term scores from cloud (school + term + year, without dropping promoted/reconciled class_id rows)
   useEffect(() => {
     if (!navigator.onLine || !user?.schoolId || !selectedClass || !academicYear || !selectedTerm) return;
     let cancelled = false;
     setCloudScoresLoading(true);
     (async () => {
       try {
-        const { data } = await supabase
-          .from('report_scores')
-          .select('*')
-          .eq('school_id', user.schoolId)
-          .eq('class_id', Number(selectedClass))
-          .eq('academic_year', academicYear)
-          .eq('term', selectedTerm);
-        
-        if (cancelled) return; // Selection changed while fetching — discard stale result
+        const cleanYear = normalizeAcademicYear(academicYear);
+        const cleanTerm = normalizeTerm(selectedTerm);
+        const { data, error } = await fetchAllPaginated(() =>
+          supabase
+            .from('report_scores')
+            .select('*')
+            .eq('school_id', user.schoolId)
+            .eq('academic_year', cleanYear)
+            .eq('term', cleanTerm)
+        );
+
+        if (cancelled) return;
+
+        if (error) {
+          console.error('[Reports] Supabase report_scores query error:', error);
+          return;
+        }
 
         if (data) {
           const formatted = data.map(cs => ({
@@ -1129,39 +1160,75 @@ const Reports = () => {
             classId: cs.class_id,
             subjectId: cs.subject_id,
             caScores: cs.ca_scores || [],
-            examScore: cs.exam_score !== null ? cs.exam_score : '',
-            classScore: cs.class_score || 0,
-            totalScore: cs.total_score || 0,
+            examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+            classScore: cs.class_score ?? 0,
+            totalScore: cs.total_score ?? 0,
             grade: cs.grade || '',
             remark: cs.remark || '',
+            isSubmitted: cs.is_submitted || false,
             termId: cs.term_id || null,
-            term: cs.term || '',
-            academicYear: cs.academic_year || '',
-            updatedAt: cs.updated_at
+            term: normalizeTerm(cs.term),
+            academicYear: normalizeAcademicYear(cs.academic_year),
+            schoolId: cs.school_id,
+            updatedAt: cs.updated_at,
+            synced: true
           }));
           setCloudScores(formatted);
 
-          // Merge cloud scores into local Dexie so offline fallback stays in sync
+          // Dirty-safe merge into local Dexie so offline fallback stays current without wiping unsynced edits
+          const schoolLearners = await db.learners
+            .filter(l => String(l.schoolId) === String(user.schoolId) || String(l.school_id || '') === String(user.schoolId))
+            .toArray();
+          const localIdByUuid = new Map();
+          for (const l of schoolLearners) {
+            if (l.supabaseId && l.id !== undefined) localIdByUuid.set(String(l.supabaseId), String(l.id));
+          }
+
           for (const cs of data) {
             try {
-              const existing = await db.scores
-                .where('learnerId').equals(cs.learner_id)
-                .filter(s => s.classId === cs.class_id && s.subjectId === cs.subject_id && s.term === cs.term && s.academicYear === cs.academic_year)
-                .first();
+              if (!cs.learner_id || !cs.subject_id) continue;
+              const altLocalId = localIdByUuid.get(String(cs.learner_id));
+              const matchingLocals = await db.scores
+                .where('schoolId').equals(String(user.schoolId))
+                .filter(s =>
+                  (String(s.learnerId) === String(cs.learner_id) || (altLocalId && String(s.learnerId) === altLocalId)) &&
+                  Number(s.subjectId) === Number(cs.subject_id) &&
+                  termsMatch(s.term, cs.term) &&
+                  yearsMatch(s.academicYear, cs.academic_year)
+                )
+                .toArray();
+
+              const existing = matchingLocals[0] || null;
+              const anyUnsynced = matchingLocals.some(m => m.synced === false);
+
               const entry = {
-                learnerId: cs.learner_id, classId: cs.class_id, subjectId: cs.subject_id,
-                caScores: cs.ca_scores || [], examScore: cs.exam_score !== null ? cs.exam_score : '',
-                classScore: cs.class_score || 0, totalScore: cs.total_score || 0,
-                grade: cs.grade || '', remark: cs.remark || '', isSubmitted: cs.is_submitted || false,
-                termId: null, term: cs.term || '', academicYear: cs.academic_year || '',
-                schoolId: cs.school_id, updatedAt: cs.updated_at, synced: true
+                learnerId: cs.learner_id,
+                classId: cs.class_id,
+                subjectId: cs.subject_id,
+                caScores: cs.ca_scores || [],
+                examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+                classScore: cs.class_score ?? 0,
+                totalScore: cs.total_score ?? 0,
+                grade: cs.grade || '',
+                remark: cs.remark || '',
+                isSubmitted: cs.is_submitted || false,
+                termId: null,
+                term: normalizeTerm(cs.term),
+                academicYear: normalizeAcademicYear(cs.academic_year),
+                schoolId: cs.school_id,
+                updatedAt: cs.updated_at,
+                synced: true
               };
+
               if (!existing) {
                 await db.scores.add(entry);
-              } else if (existing.updatedAt !== cs.updated_at || existing.totalScore !== cs.total_score) {
+              } else if (!anyUnsynced && shouldCloudOverwriteLocal(existing, cs)) {
                 await db.scores.update(existing.id, entry);
+                if (matchingLocals.length > 1) {
+                  await db.scores.bulkDelete(matchingLocals.slice(1).map(m => m.id));
+                }
               }
-            } catch (_) { /* non-critical: local cache update failed, cloud data still shown */ }
+            } catch (_) { /* non-critical local cache write */ }
           }
         }
       } catch (err) {
@@ -1173,16 +1240,10 @@ const Reports = () => {
     return () => { cancelled = true; };
   }, [user, selectedClass, academicYear, selectedTerm]);
 
-  // Merge strategy: cloud scores take priority over local for the selected class/term/year.
-  // For other classes/terms, we still rely on localScores so all data is always available.
+  // Dirty-safe merge: unsynced local scores (`synced === false`) always win; otherwise newer `updatedAt` wins.
   const scores = React.useMemo(() => {
-    const local = localScores || [];
-    if (cloudScores.length === 0) return local;
-    // Build a set of cloud score keys so we can replace matching local ones
-    const cloudKeys = new Set(cloudScores.map(s => `${s.learnerId}|${s.classId}|${s.subjectId}|${s.term}|${s.academicYear}`));
-    const filteredLocal = local.filter(s => !cloudKeys.has(`${s.learnerId}|${s.classId}|${s.subjectId}|${s.term}|${s.academicYear}`));
-    return [...filteredLocal, ...cloudScores];
-  }, [cloudScores, localScores]);
+    return mergeScoreRecords(localScores || [], cloudScores || [], learners || []);
+  }, [cloudScores, localScores, learners]);
 
   // ── View state: 'config' | 'preview' ─────────────────────────────────────
   const [view, setView] = useState('config');
@@ -1209,11 +1270,11 @@ const Reports = () => {
   });
   const [isSaving, setIsSaving] = useState(false);
 
-  // Sync school settings
+  // Sync school settings (with offline fallback to db.academicYears or recorded score years)
   useEffect(() => {
     if (schoolInfo) {
-      if (schoolInfo.currentAcademicYear) setAcademicYear(schoolInfo.currentAcademicYear);
-      if (schoolInfo.currentTerm)         setSelectedTerm(schoolInfo.currentTerm);
+      if (schoolInfo.currentAcademicYear) setAcademicYear(prev => prev || normalizeAcademicYear(schoolInfo.currentAcademicYear));
+      if (schoolInfo.currentTerm)         setSelectedTerm(prev => prev || normalizeTerm(schoolInfo.currentTerm));
       setForm(f => ({
         ...f,
         vacationDate:   schoolInfo.vacationDate   || '',
@@ -1222,24 +1283,58 @@ const Reports = () => {
     }
   }, [schoolInfo]);
 
-  // Cloud sync summaries
+  useEffect(() => {
+    if (academicYear) return;
+    if (schoolInfo?.currentAcademicYear) {
+      setAcademicYear(normalizeAcademicYear(schoolInfo.currentAcademicYear));
+      return;
+    }
+    const currentYrObj = (academicYearsList || []).find(y => y.isCurrent);
+    if (currentYrObj?.name) {
+      setAcademicYear(normalizeAcademicYear(currentYrObj.name));
+      return;
+    }
+    const scoreYear = (localScores || []).map(s => normalizeAcademicYear(s.academicYear)).filter(Boolean).sort().reverse()[0];
+    if (scoreYear) {
+      setAcademicYear(scoreYear);
+    }
+  }, [academicYear, schoolInfo, academicYearsList, localScores]);
+
+  // Cloud sync summaries (paginated + dirty-guarded)
   useEffect(() => {
     if (!navigator.onLine || !user?.schoolId) return;
     (async () => {
       try {
-        const { data, error } = await supabase.from('report_summaries').select('*').eq('school_id', user.schoolId);
+        const { data, error } = await fetchAllPaginated(() =>
+          supabase.from('report_summaries').select('*').eq('school_id', user.schoolId)
+        );
         if (data && !error) {
           for (const s of data) {
-            const existing = await db.reportSummaries.where('supabaseId').equals(s.id).first();
+            const existing = await db.reportSummaries.where('supabaseId').equals(s.id).first()
+              || await db.reportSummaries
+                .where('schoolId').equals(String(s.school_id))
+                .filter(ls => String(ls.learnerId) === String(s.learner_id) && termsMatch(ls.term, s.term) && yearsMatch(ls.academicYear, s.academic_year))
+                .first();
+            if (existing && existing.synced === false) {
+              if (!existing.supabaseId) await db.reportSummaries.update(existing.id, { supabaseId: s.id });
+              continue;
+            }
             await db.reportSummaries.put({
+              ...(existing || {}),
               id: existing?.id,
               schoolId: s.school_id, learnerId: s.learner_id, classId: s.class_id,
-              academicYear: s.academic_year, term: s.term,
+              academicYear: normalizeAcademicYear(s.academic_year), term: normalizeTerm(s.term),
               attendancePresent: s.attendance_present, attendanceTotal: s.attendance_total,
               conduct: s.conduct, attitude: s.attitude,
               teacherRemark: s.teacher_remark, headteacherRemark: s.headteacher_remark,
               promotedTo: s.promoted_to, nextTermBegins: s.next_term_begins,
-              feesOwed: s.fees_owed, nextTermBill: s.next_term_bill, isReleased: s.is_released || false, synced: true, supabaseId: s.id,
+              feesOwed: s.fees_owed, nextTermBill: s.next_term_bill,
+              classAverage: s.class_average ?? existing?.classAverage ?? null,
+              classRank: s.class_rank ?? existing?.classRank ?? null,
+              totalGraded: s.total_graded ?? existing?.totalGraded ?? null,
+              isReleased: s.is_released || false,
+              updatedAt: s.updated_at,
+              synced: true, supabaseId: s.id,
             });
           }
         }
@@ -1376,24 +1471,24 @@ const Reports = () => {
     
     if (reportSummaries && academicYear && selectedTerm) {
       reportSummaries.forEach(s => {
-        if (Number(s.classId) === targetClassId && 
-            s.academicYear === academicYear && 
-            s.term === selectedTerm) {
+        if (Number(s.classId) === targetClassId &&
+            yearsMatch(s.academicYear, academicYear) &&
+            termsMatch(s.term, selectedTerm)) {
           historicalLearnerIds.add(String(s.learnerId));
         }
       });
     }
-    
+
     if (scores && academicYear && selectedTerm) {
       scores.forEach(s => {
         const sClassId = s.classId || s.class_id;
         const sLearnerId = s.learnerId || s.learner_id;
         const sYear = s.academicYear || s.academic_year;
         const sTerm = s.term;
-        
-        if (Number(sClassId) === targetClassId && 
-            sYear === academicYear && 
-            sTerm === selectedTerm) {
+
+        if (Number(sClassId) === targetClassId &&
+            yearsMatch(sYear, academicYear) &&
+            termsMatch(sTerm, selectedTerm)) {
           historicalLearnerIds.add(String(sLearnerId));
         }
       });
@@ -1401,7 +1496,7 @@ const Reports = () => {
 
     return learners.filter(l => {
       // Condition 1: Currently active in this class
-      if (l.currentClassId === targetClassId && l.status !== 'Alumni' && l.status !== 'Graduated') {
+      if (Number(l.currentClassId) === targetClassId && l.status !== 'Alumni' && l.status !== 'Graduated') {
         return true;
       }
       // Condition 2: Has historical records for this class/term/year
@@ -1409,32 +1504,75 @@ const Reports = () => {
       const lSupId = l.supabaseId ? String(l.supabaseId) : null;
       return historicalLearnerIds.has(lId) || (lSupId && historicalLearnerIds.has(lSupId));
     })
-    .sort((a, b) => a.fullName.localeCompare(b.fullName));
+    .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
   }, [learners, selectedClass, reportSummaries, scores, academicYear, selectedTerm]);
 
-  // Subjects for class
+  // Helper: collects all scores belonging to a learner in the selected term & academic year,
+  // deduplicated by subjectId (preferring selectedClass if multiple classIds exist, else keeping the learner's term score so promotions/classId drift never hide marks).
+  const getLearnerScoresForTerm = React.useCallback((learner) => {
+    if (!learner || !scores || !selectedTerm || !academicYear) return [];
+    const targetClassNum = Number(selectedClass);
+    const bySubject = new Map();
+
+    for (const s of scores) {
+      if (!scoreMatchesLearner(s, learner)) continue;
+      if (!termsMatch(s.term, selectedTerm) || !yearsMatch(s.academicYear ?? s.academic_year, academicYear)) continue;
+      const subIdNum = Number(s.subjectId ?? s.subject_id);
+      if (Number.isNaN(subIdNum)) continue;
+
+      const prev = bySubject.get(subIdNum);
+      if (!prev) {
+        bySubject.set(subIdNum, s);
+      } else {
+        const sMatchesClass = Number(s.classId) === targetClassNum;
+        const prevMatchesClass = Number(prev.classId) === targetClassNum;
+        if (sMatchesClass && !prevMatchesClass) {
+          bySubject.set(subIdNum, s);
+        } else if (sMatchesClass === prevMatchesClass) {
+          if (s.synced === false && prev.synced !== false) {
+            bySubject.set(subIdNum, s);
+          } else if (toEpochMs(s.updatedAt) > toEpochMs(prev.updatedAt)) {
+            bySubject.set(subIdNum, s);
+          }
+        }
+      }
+    }
+
+    return Array.from(bySubject.values());
+  }, [scores, selectedClass, selectedTerm, academicYear]);
+
+  // All term scores across learners in this class (used to ensure scored subjects are never hidden even if classSubjects is out-of-sync)
+  const classTermScores = useMemo(() => {
+    if (!classLearners.length || !scores) return [];
+    const all = [];
+    for (const l of classLearners) {
+      all.push(...getLearnerScoresForTerm(l));
+    }
+    return all;
+  }, [classLearners, scores, getLearnerScoresForTerm]);
+
+  // Effective subjects for class: union of linked classSubjects AND any subject with recorded marks for this class/term/year
   const classSubjectList = useMemo(() => {
-    if (!selectedClass || !classSubjects || !subjects) return [];
-    const ids = new Set(classSubjects.filter(cs => cs.classId === Number(selectedClass)).map(cs => cs.subjectId));
-    return subjects.filter(s => ids.has(s.id));
-  }, [classSubjects, subjects, selectedClass]);
+    if (!selectedClass || !subjects) return [];
+    return resolveEffectiveSubjectList(classSubjects || [], subjects, selectedClass, classTermScores);
+  }, [classSubjects, subjects, selectedClass, classTermScores]);
 
   // Per-learner averages
   const learnerAverages = useMemo(() => {
     if (!classLearners.length || !scores) return {};
     const map = {};
+    const gradingHelpers = { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade };
     classLearners.forEach(l => {
-      const ls = scores.filter(s => 
-        (s.learnerId === l.id || s.learnerId === String(l.id) || (l.supabaseId && s.learnerId === l.supabaseId)) && 
-        s.classId === Number(selectedClass) && 
-        s.term === selectedTerm && 
-        s.academicYear === academicYear
-      );
+      const ls = getLearnerScoresForTerm(l);
       if (!ls.length) { map[l.id] = null; return; }
-      map[l.id] = parseFloat((ls.reduce((a, s) => a + (Number(s.totalScore) || 0), 0) / ls.length).toFixed(2));
+      const totals = ls
+        .map(rec => resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers).total)
+        .filter(t => t !== null && t !== undefined && !Number.isNaN(Number(t)));
+      if (!totals.length) { map[l.id] = null; return; }
+      map[l.id] = parseFloat((totals.reduce((a, t) => a + Number(t), 0) / totals.length).toFixed(2));
     });
     return map;
-  }, [classLearners, scores, selectedClass, selectedTerm, academicYear]);
+  }, [classLearners, scores, getLearnerScoresForTerm, globalSettings, gradingScale]);
 
   const learnerRankings = useMemo(() => {
     const valid = Object.entries(learnerAverages).filter(([, v]) => v !== null).sort(([, a], [, b]) => b - a);
@@ -1469,7 +1607,9 @@ const Reports = () => {
   const activeSummary = useMemo(() => {
     if (!activeLearnerId || !activeLearner || !reportSummaries || !academicYear || !selectedTerm) return null;
     return reportSummaries.find(s =>
-      (s.learnerId === activeLearnerId || s.learnerId === String(activeLearnerId) || (activeLearner.supabaseId && s.learnerId === activeLearner.supabaseId)) && s.academicYear === academicYear && s.term === selectedTerm
+      scoreMatchesLearner(s, activeLearner) &&
+      yearsMatch(s.academicYear, academicYear) &&
+      termsMatch(s.term, selectedTerm)
     );
   }, [activeLearnerId, activeLearner, reportSummaries, academicYear, selectedTerm]);
 
@@ -1506,26 +1646,17 @@ const Reports = () => {
   const activeGrades = useMemo(() => {
     if (!activeLearnerId || !activeLearner || !classSubjectList.length || !scores) return [];
     const filteredSubjects = filterSubjectsForLearner(classSubjectList, activeLearner);
-    const ls = scores.filter(s => 
-      (s.learnerId === activeLearnerId || s.learnerId === String(activeLearnerId) || (activeLearner.supabaseId && s.learnerId === activeLearner.supabaseId)) && 
-      s.classId === Number(selectedClass) && 
-      s.term === selectedTerm && 
-      s.academicYear === academicYear
-    );
+    const ls = getLearnerScoresForTerm(activeLearner);
+    const gradingHelpers = { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade };
     return filteredSubjects.map(subj => {
-      const rec  = ls.find(s => s.subjectId === subj.id);
-      const hasCa = rec?.caScores && Array.isArray(rec.caScores) && rec.caScores.some(score => score !== undefined && score !== null && score !== '');
-      const hasExam = rec?.examScore !== undefined && rec.examScore !== null && rec.examScore !== '';
-      const ca = hasCa ? calculateCaTotal(rec.caScores, globalSettings) : null;
-      const exam = hasExam ? calculateExamTotal(rec.examScore, globalSettings) : null;
-      const total = (hasCa || hasExam) ? calculateTotal(ca || 0, exam || 0) : null;
-      const { grade, remark } = getGrade(total, gradingScale);
-      return { 
-        subjectName: formatSubjectNameForLearner(subj.name, activeLearner), 
-        ca, exam, total, grade, remark 
+      const rec = ls.find(s => Number(s.subjectId ?? s.subject_id) === Number(subj.id));
+      const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers);
+      return {
+        subjectName: formatSubjectNameForLearner(subj.name, activeLearner),
+        ca, exam, total, grade, remark
       };
     });
-  }, [activeLearnerId, activeLearner, classSubjectList, scores, selectedClass, selectedTerm, academicYear, gradingScale, globalSettings]);
+  }, [activeLearnerId, activeLearner, classSubjectList, scores, getLearnerScoresForTerm, gradingScale, globalSettings]);
 
   // Can preview
   const canPreview = selectedClass && academicYear && selectedTerm && (generateMode === 'all' || selectedIndividualId);
@@ -2060,10 +2191,10 @@ const Reports = () => {
   // ── Render report card ─────────────────────────────────────────────────────
   const renderCard = (learner) => {
     const lId     = learner.id;
-    const summary = reportSummaries?.find(s => 
-      (s.learnerId === lId || s.learnerId === String(lId) || (learner.supabaseId && s.learnerId === learner.supabaseId)) && 
-      s.academicYear === academicYear && 
-      s.term === selectedTerm
+    const summary = reportSummaries?.find(s =>
+      scoreMatchesLearner(s, learner) &&
+      yearsMatch(s.academicYear, academicYear) &&
+      termsMatch(s.term, selectedTerm)
     );
     const isActive = lId === activeLearnerId;
     const avg     = learnerAverages[lId];
@@ -2072,23 +2203,14 @@ const Reports = () => {
     const grades = (() => {
       if (!scores || !classSubjectList.length) return [];
       const filteredSubjects = filterSubjectsForLearner(classSubjectList, learner);
-      const ls = scores.filter(s => 
-        (s.learnerId === lId || s.learnerId === String(lId) || (learner.supabaseId && s.learnerId === learner.supabaseId)) && 
-        s.classId === Number(selectedClass) && 
-        s.term === selectedTerm && 
-        s.academicYear === academicYear
-      );
+      const ls = getLearnerScoresForTerm(learner);
+      const gradingHelpers = { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade };
       return filteredSubjects.map(subj => {
-        const rec   = ls.find(s => s.subjectId === subj.id);
-        const hasCa = rec?.caScores && Array.isArray(rec.caScores) && rec.caScores.some(score => score !== undefined && score !== null && score !== '');
-        const hasExam = rec?.examScore !== undefined && rec.examScore !== null && rec.examScore !== '';
-        const ca = hasCa ? calculateCaTotal(rec.caScores, globalSettings) : null;
-        const exam = hasExam ? calculateExamTotal(rec.examScore, globalSettings) : null;
-        const total = (hasCa || hasExam) ? calculateTotal(ca || 0, exam || 0) : null;
-        const { grade, remark } = getGrade(total, gradingScale);
-        return { 
-          subjectName: formatSubjectNameForLearner(subj.name, learner), 
-          ca, exam, total, grade, remark 
+        const rec = ls.find(s => Number(s.subjectId ?? s.subject_id) === Number(subj.id));
+        const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers);
+        return {
+          subjectName: formatSubjectNameForLearner(subj.name, learner),
+          ca, exam, total, grade, remark
         };
       });
     })();
@@ -2834,15 +2956,10 @@ const Reports = () => {
                                     const isReleased = summary && (summary.isReleased || summary.is_released);
 
                                     // Grading progress
-                                    const studentScores = scores.filter(s =>
-                                      (s.learnerId === l.id || s.learnerId === String(l.id) || (l.supabaseId && s.learnerId === l.supabaseId)) &&
-                                      s.classId === Number(selectedClass) &&
-                                      s.term === selectedTerm &&
-                                      s.academicYear === academicYear
-                                    );
+                                    const studentScores = getLearnerScoresForTerm(l);
                                     const subjectsGraded = studentScores.length;
                                     const totalClassSubjects = classSubjectList.length;
-                                    const isFullyGraded = totalClassSubjects > 0 && subjectsGraded === totalClassSubjects;
+                                    const isFullyGraded = totalClassSubjects > 0 && subjectsGraded >= totalClassSubjects;
 
                                     // Remarks status
                                     const hasTeacherRemark = summary && summary.teacherRemark && summary.teacherRemark !== '—' && summary.teacherRemark.trim() !== '';

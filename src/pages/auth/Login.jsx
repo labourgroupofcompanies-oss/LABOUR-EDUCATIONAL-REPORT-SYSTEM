@@ -5,6 +5,7 @@ import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
 import authService from '../../services/authService';
 import loginRateLimitService from '../../services/loginRateLimitService';
+import TeacherActivationModal from './TeacherActivationModal';
 
 const Login = () => {
   // Login States
@@ -42,21 +43,27 @@ const Login = () => {
 
 
 
-  // Redirect if already logged in
+  // Redirect if already logged in (wait while activation welcome screen is showing)
   useEffect(() => {
-    if (user) {
+    if (user && !showActivation) {
       navigate('/');
     }
-  }, [user, navigate]);
+  }, [user, showActivation, navigate]);
 
-  // Portal Activation States
-  const [showActivation, setShowActivation] = useState(false);
-  const [activationEmail, setActivationEmail] = useState('');
-  const [checking, setChecking] = useState(false);
-  const [teacherProfile, setTeacherProfile] = useState(null);
-  const [newPassword, setNewPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
-  const [activationSuccess, setActivationSuccess] = useState('');
+  // Portal Activation States (supports deep links: ?activate=1&email=...&code=...)
+  const [activationInit] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search);
+      return {
+        open: p.get('activate') === '1',
+        email: p.get('email') || '',
+        code: p.get('code') || ''
+      };
+    } catch {
+      return { open: false, email: '', code: '' };
+    }
+  });
+  const [showActivation, setShowActivation] = useState(activationInit.open);
 
   // Forgot Password States
   const [showForgotPassword, setShowForgotPassword] = useState(false);
@@ -231,234 +238,27 @@ const Login = () => {
     }
   };
 
-  // ── Teacher Profile Live Verification Handler ─────────────────────
-  const verifyTeacher = async (emailInput) => {
-    setError('');
-    setActivationSuccess('');
-    if (!emailInput) return;
-
-    setChecking(true);
-    try {
-      const { data, error: rpcErr } = await supabase.rpc('verify_unclaimed_teacher', {
-        teacher_email: emailInput.toLowerCase().trim()
-      });
-
-      if (rpcErr) throw rpcErr;
-
-      if (!data) {
-        throw new Error('No registered teacher found with this email.');
-      }
-
-      if (data.is_claimed) {
-        throw new Error('This teacher portal is already active. Please sign in directly.');
-      }
-
-      setTeacherProfile(data);
-      setActivationSuccess(`Registry found for ${data.full_name}! Create your portal password below.`);
-    } catch (err) {
-      setError(err.message || 'Failed to verify email address.');
-      setTeacherProfile(null);
-    } finally {
-      setChecking(false);
-    }
-  };
-
-  // ── Portal Activation Handler ─────────────────────────────────────
-  const handleActivate = async (e) => {
-    e.preventDefault();
-    if (!teacherProfile) return;
-
-    if (newPassword !== confirmPassword) {
-      setError('Passwords do not match.');
-      return;
-    }
-
-    if (newPassword.length < 6) {
-      setError('Password must be at least 6 characters.');
-      return;
-    }
-
-    setLoading(true);
-    setError('');
-
-    try {
-      const { data: userId, error: rpcErr } = await supabase.rpc('activate_teacher_account', {
-        teacher_email: teacherProfile.email,
-        teacher_password: newPassword
-      });
-
-      if (rpcErr) throw rpcErr;
-
-      const localRecord = {
-        id: userId,
-        fullName: teacherProfile.full_name,
-        staffId: teacherProfile.staff_id,
-        email: teacherProfile.email,
-        role: 'teacher',
-        isClaimed: true,
-        schoolId: teacherProfile.school_id,
-        createdAt: new Date().toISOString()
-      };
-      await db.profiles.put(localRecord);
-
-      if (teacherProfile.id && teacherProfile.id !== userId) {
-        try {
-          await db.profiles.delete(teacherProfile.id);
-          const localAssigns = await db.teacherAssignments.where('teacherId').equals(teacherProfile.id).toArray();
-          for (const a of localAssigns) {
-            await db.teacherAssignments.update(a.id, { teacherId: userId });
-          }
-        } catch (dbErr) {
-          console.warn('Local cleanup notice:', dbErr);
-        }
-      }
-
-      try {
-        await login(teacherProfile.email, newPassword);
-        alert('Teacher Portal activated successfully!');
-        navigate('/');
-      } catch (loginErr) {
-        alert('Portal activated! Please sign in with your new password.');
-        setEmail(teacherProfile.email);
-        setShowActivation(false);
-        setTeacherProfile(null);
-        setNewPassword('');
-        setConfirmPassword('');
-        setActivationEmail('');
-        setActivationSuccess('');
-      }
-    } catch (err) {
-      setError(err.message || 'Failed to claim teacher portal.');
-    } finally {
-      setLoading(false);
-    }
-  };
-
   // ── RENDER PORTAL ACTIVATION VIEW ─────────────────────────────────
   if (showActivation) {
     return (
-      <div style={{
-        position: 'fixed',
-        inset: 0,
-        zIndex: 9999,
-        minHeight: '100vh',
-        background: 'rgba(9, 9, 11, 0.75)',
-        backdropFilter: 'blur(8px)',
-        display: 'flex',
-        alignItems: 'center',
-        justifyContent: 'center',
-        padding: '1.5rem',
-        overflowY: 'auto'
-      }}>
-        <div style={{ width: '100%', maxWidth: '440px', background: '#FFFFFF', borderRadius: '24px', boxShadow: '0 25px 60px rgba(0, 0, 0, 0.3)', padding: '2.25rem', border: '1px solid #E4E4E7', margin: 'auto' }}>
-          <div style={{ textAlign: 'center', marginBottom: '1.75rem' }}>
-            <div style={{ width: '56px', height: '56px', background: 'rgba(37, 99, 235, 0.1)', borderRadius: '16px', display: 'flex', alignItems: 'center', justifyContent: 'center', margin: '0 auto 1rem', color: '#2563eb', fontSize: '1.4rem', border: '1px solid rgba(37, 99, 235, 0.25)' }}>
-              <i className="fas fa-key" />
-            </div>
-            <h2 style={{ fontFamily: 'Outfit, sans-serif', fontSize: '1.4rem', color: '#09090b', fontWeight: 800, margin: '0 0 0.25rem' }}>Teacher Portal Activation</h2>
-            <p style={{ color: '#71717a', fontSize: '0.82rem', margin: 0 }}>Verify your email to set your portal password</p>
-          </div>
-
-          {error && (
-            <div style={{ background: '#FEF2F2', color: '#EF4444', padding: '0.75rem 1rem', borderRadius: '12px', marginBottom: '1.25rem', fontSize: '0.82rem', border: '1px solid #FECACA', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <i className="fas fa-exclamation-circle" />
-              <span>{error}</span>
-            </div>
-          )}
-
-          {activationSuccess && (
-            <div style={{ background: '#ECFDF5', color: '#10B981', padding: '0.75rem 1rem', borderRadius: '12px', marginBottom: '1.25rem', fontSize: '0.82rem', border: '1px solid #A7F3D0', display: 'flex', alignItems: 'center', gap: '8px' }}>
-              <i className="fas fa-check-circle" />
-              <span>{activationSuccess}</span>
-            </div>
-          )}
-
-          <form onSubmit={handleActivate}>
-            <div style={{ marginBottom: '1.25rem' }}>
-              <label style={{ display: 'block', color: '#18181b', fontWeight: 700, fontSize: '0.8rem', marginBottom: '0.4rem' }}>Registered Email</label>
-              <div style={{ display: 'flex', gap: '8px' }}>
-                <input 
-                  type="email" 
-                  placeholder="teacher@school.edu.gh"
-                  value={activationEmail}
-                  onChange={(e) => { setActivationEmail(e.target.value); setError(''); setActivationSuccess(''); }}
-                  required
-                  disabled={checking || !!teacherProfile}
-                  style={{ flex: 1, padding: '0.75rem 1rem', borderRadius: '12px', border: '1.5px solid #E4E4E7', fontSize: '0.9rem', outline: 'none', color: '#18181b' }}
-                />
-                {!teacherProfile && (
-                  <button 
-                    type="button" 
-                    onClick={() => verifyTeacher(activationEmail)}
-                    disabled={checking || !activationEmail.trim()}
-                    style={{ background: '#2563eb', color: 'white', fontWeight: 800, padding: '0 1.15rem', borderRadius: '12px', border: 'none', cursor: 'pointer', fontSize: '0.85rem' }}
-                  >
-                    {checking ? <i className="fas fa-spinner fa-spin" /> : 'Verify'}
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {teacherProfile && (
-              <div style={{ background: '#FAFAFA', border: '1px solid #E4E4E7', padding: '1rem', borderRadius: '14px', marginBottom: '1.25rem' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '0.85rem' }}>
-                  <div style={{ width: '36px', height: '36px', borderRadius: '10px', background: 'rgba(37, 99, 235, 0.1)', color: '#2563eb', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800 }}>
-                    <i className="fas fa-user-check" />
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '0.9rem', fontWeight: 800, color: '#09090b' }}>{teacherProfile.full_name}</div>
-                    <div style={{ fontSize: '0.75rem', color: '#71717a' }}>Staff ID: {teacherProfile.staff_id || 'Active'}</div>
-                  </div>
-                </div>
-
-                <div style={{ marginBottom: '0.85rem' }}>
-                  <label style={{ display: 'block', color: '#18181b', fontWeight: 700, fontSize: '0.78rem', marginBottom: '0.35rem' }}>Create Password</label>
-                  <input 
-                    type="password" 
-                    placeholder="••••••••"
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    required
-                    style={{ width: '100%', padding: '0.7rem 0.85rem', borderRadius: '10px', border: '1.5px solid #E4E4E7', fontSize: '0.9rem', outline: 'none', color: '#18181b' }}
-                  />
-                </div>
-
-                <div>
-                  <label style={{ display: 'block', color: '#18181b', fontWeight: 700, fontSize: '0.78rem', marginBottom: '0.35rem' }}>Confirm Password</label>
-                  <input 
-                    type="password" 
-                    placeholder="••••••••"
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    required
-                    style={{ width: '100%', padding: '0.7rem 0.85rem', borderRadius: '10px', border: '1.5px solid #E4E4E7', fontSize: '0.9rem', outline: 'none', color: '#18181b' }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {teacherProfile && (
-              <button 
-                type="submit" 
-                disabled={loading}
-                style={{ width: '100%', padding: '0.85rem', background: '#09090b', color: 'white', fontWeight: 900, borderRadius: '14px', border: 'none', cursor: 'pointer', fontSize: '0.95rem', boxShadow: '0 4px 14px rgba(9, 9, 11, 0.3)' }}
-              >
-                {loading ? <i className="fas fa-spinner fa-spin" /> : 'Activate & Sign In'}
-              </button>
-            )}
-          </form>
-
-          <div style={{ marginTop: '1.5rem', textAlign: 'center' }}>
-            <button
-              type="button"
-              onClick={() => { setShowActivation(false); setError(''); setTeacherProfile(null); }}
-              style={{ background: 'none', border: 'none', color: '#71717a', fontSize: '0.82rem', cursor: 'pointer', fontWeight: 700 }}
-            >
-              <i className="fas fa-arrow-left" style={{ marginRight: '6px' }} /> Back to Sign In
-            </button>
-          </div>
-        </div>
-      </div>
+      <TeacherActivationModal
+        initialEmail={activationInit.email}
+        initialCode={activationInit.code}
+        autoVerify={Boolean(activationInit.open && activationInit.email && activationInit.code)}
+        onLogin={login}
+        onComplete={(signedInOk, activatedEmail) => {
+          setShowActivation(false);
+          if (signedInOk) {
+            navigate('/');
+          } else if (activatedEmail) {
+            setEmail(activatedEmail);
+          }
+        }}
+        onClose={() => {
+          setShowActivation(false);
+          setError('');
+        }}
+      />
     );
   }
 

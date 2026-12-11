@@ -78,6 +78,19 @@ export function formatRemainingTimeDigital(ms) {
 class LoginRateLimitService {
   constructor() {
     this.memoryCache = new Map();
+    // Lockouts are now scoped per account only. Purge any legacy device-wide
+    // lock so one user's failures on a shared computer no longer block others.
+    this.clearLegacyDeviceLock();
+  }
+
+  clearLegacyDeviceLock() {
+    try {
+      const devKey = this.getDeviceKey();
+      localStorage.removeItem(devKey);
+      sessionStorage.removeItem(devKey);
+      this.memoryCache.delete(devKey);
+      db.settings.delete(devKey).catch(() => {});
+    } catch (_) {}
   }
 
   getStorageKey(identifier) {
@@ -140,21 +153,12 @@ class LoginRateLimitService {
     const now = Date.now();
     let highestLockout = null;
 
-    // Check specific identifier key
+    // Lockouts are scoped to the specific account identifier only
     if (rawIdentifier) {
       const userKey = this.getStorageKey(rawIdentifier);
       const userRec = this.loadRecord(userKey);
       if (userRec && userRec.lockedUntil && userRec.lockedUntil > now) {
         highestLockout = userRec;
-      }
-    }
-
-    // Check device-level key
-    const devKey = this.getDeviceKey();
-    const devRec = this.loadRecord(devKey);
-    if (devRec && devRec.lockedUntil && devRec.lockedUntil > now) {
-      if (!highestLockout || devRec.lockedUntil > highestLockout.lockedUntil) {
-        highestLockout = devRec;
       }
     }
 
@@ -174,8 +178,7 @@ class LoginRateLimitService {
     }
 
     // Not locked: return current failed attempt count
-    const targetKey = rawIdentifier ? this.getStorageKey(rawIdentifier) : this.getDeviceKey();
-    const currentRec = this.loadRecord(targetKey);
+    const currentRec = rawIdentifier ? this.loadRecord(this.getStorageKey(rawIdentifier)) : null;
     const failedAttempts = currentRec?.failedAttempts || 0;
     const remainingAttempts = Math.max(0, MAX_LOGIN_ATTEMPTS - failedAttempts);
 
@@ -200,10 +203,12 @@ class LoginRateLimitService {
    *   Strike 3+: 6 hours
    */
   recordFailedAttempt(rawIdentifier = null) {
-    const userKey = rawIdentifier ? this.getStorageKey(rawIdentifier) : null;
-    const devKey = this.getDeviceKey();
+    if (!rawIdentifier) {
+      return this.checkLockout(null);
+    }
+    const userKey = this.getStorageKey(rawIdentifier);
 
-    const currentRec = (userKey ? this.loadRecord(userKey) : null) || this.loadRecord(devKey) || {
+    const currentRec = this.loadRecord(userKey) || {
       failedAttempts: 0,
       strikeCount: 0,
       lockedUntil: null
@@ -239,8 +244,7 @@ class LoginRateLimitService {
         lastAttemptAt: new Date().toISOString()
       };
 
-      if (userKey) this.saveRecord(userKey, updatedRecord);
-      this.saveRecord(devKey, updatedRecord);
+      this.saveRecord(userKey, updatedRecord);
 
       return {
         isLocked: true,
@@ -263,8 +267,7 @@ class LoginRateLimitService {
       lastAttemptAt: new Date().toISOString()
     };
 
-    if (userKey) this.saveRecord(userKey, updatedRecord);
-    this.saveRecord(devKey, updatedRecord);
+    this.saveRecord(userKey, updatedRecord);
 
     const remainingAttempts = MAX_LOGIN_ATTEMPTS - newFailedAttempts;
     return {
@@ -294,11 +297,7 @@ class LoginRateLimitService {
         db.settings.delete(userKey).catch(() => {});
       }
 
-      const devKey = this.getDeviceKey();
-      localStorage.removeItem(devKey);
-      sessionStorage.removeItem(devKey);
-      this.memoryCache.delete(devKey);
-      db.settings.delete(devKey).catch(() => {});
+      this.clearLegacyDeviceLock();
     } catch (_) {}
   }
 }

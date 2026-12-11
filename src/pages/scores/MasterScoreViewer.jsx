@@ -6,6 +6,14 @@ import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
 import { useLiveQuery } from 'dexie-react-hooks';
 import LogoPreloader from '../../components/common/LogoPreloader';
+import { fetchAllPaginated } from '../../services/syncDown';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  termsMatch,
+  yearsMatch,
+  mergeScoreRecords
+} from '../../utils/scoreKeyUtils';
 
 const MasterScoreViewer = () => {
   const navigate = useNavigate();
@@ -60,6 +68,7 @@ const MasterScoreViewer = () => {
       setLearners(localLearners || []);
 
       let allScores = localScores || [];
+      let mergedLearnersList = localLearners || [];
       if (navigator.onLine && schoolId) {
         try {
           const [
@@ -68,8 +77,8 @@ const MasterScoreViewer = () => {
             { data: cloudClasses },
             { data: cloudSubjects }
           ] = await Promise.all([
-            supabase.from('report_scores').select('*').eq('school_id', schoolId),
-            supabase.from('report_learners').select('*').eq('school_id', schoolId),
+            fetchAllPaginated(() => supabase.from('report_scores').select('*').eq('school_id', schoolId)),
+            fetchAllPaginated(() => supabase.from('report_learners').select('*').eq('school_id', schoolId)),
             supabase.from('report_classes').select('*').eq('school_id', schoolId),
             supabase.from('report_subjects').select('*').eq('school_id', schoolId),
           ]);
@@ -97,7 +106,8 @@ const MasterScoreViewer = () => {
                 lMap.set(String(cl.id), cl);
               }
             });
-            setLearners(Array.from(new Set(lMap.values())));
+            mergedLearnersList = Array.from(new Set(lMap.values()));
+            setLearners(mergedLearnersList);
           }
 
           // 2. Merge cloud classes
@@ -130,10 +140,11 @@ const MasterScoreViewer = () => {
             setSubjects(Array.from(new Set(sMap.values())));
           }
 
-          // 4. Merge cloud scores
+          // 4. Dirty-safe merge of cloud scores with local scores
           if (!scoreErr && cloudScores && cloudScores.length > 0) {
             const mappedCloud = cloudScores.map(cs => ({
               id: cs.id,
+              schoolId: cs.school_id || schoolId,
               learnerId: cs.learner_id,
               classId: cs.class_id,
               subjectId: cs.subject_id,
@@ -144,16 +155,13 @@ const MasterScoreViewer = () => {
               grade: cs.grade || 'F',
               remark: cs.remark || '',
               isSubmitted: cs.is_submitted || false,
-              term: cs.term || 'Term 1',
-              academicYear: cs.academic_year || '2025/2026',
+              term: normalizeTerm(cs.term) || 'Term 1',
+              academicYear: normalizeAcademicYear(cs.academic_year) || '2025/2026',
+              updatedAt: cs.updated_at,
               synced: true,
             }));
 
-            // Merge cloud scores with local scores to prevent duplicates
-            const combinedMap = new Map();
-            allScores.forEach(s => combinedMap.set(`${s.learnerId}_${s.subjectId}_${s.term}_${s.academicYear}`, s));
-            mappedCloud.forEach(s => combinedMap.set(`${s.learnerId}_${s.subjectId}_${s.term}_${s.academicYear}`, s));
-            allScores = Array.from(combinedMap.values());
+            allScores = mergeScoreRecords(allScores, mappedCloud, mergedLearnersList);
           }
         } catch (cloudErr) {
           console.warn('[MasterScoreViewer] Could not fetch cloud data, reading Dexie:', cloudErr);
@@ -237,8 +245,8 @@ const MasterScoreViewer = () => {
   // Filtered master score records
   const filteredScores = useMemo(() => {
     return scores.filter(sc => {
-      if (selectedAcademicYear && sc.academicYear !== selectedAcademicYear) return false;
-      if (selectedTerm && sc.term !== selectedTerm) return false;
+      if (selectedAcademicYear && !yearsMatch(sc.academicYear, selectedAcademicYear)) return false;
+      if (selectedTerm && !termsMatch(sc.term, selectedTerm)) return false;
       if (selectedClass !== 'all' && String(sc.classId) !== String(selectedClass)) return false;
       if (selectedSubject !== 'all' && String(sc.subjectId) !== String(selectedSubject)) return false;
       if (statusFilter === 'submitted' && !sc.isSubmitted) return false;

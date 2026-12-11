@@ -8,6 +8,7 @@ import { enqueueSync } from '../../services/syncEngine';
 import LearnerPhoto from '../../components/common/LearnerPhoto';
 import { getNextClassForPromotion } from '../../utils/promotionUtils';
 import { getTeacherIdentifierSet, isAssignmentForTeacher } from '../../utils/teacherUtils';
+import { normalizeTerm, normalizeAcademicYear, termsMatch, yearsMatch, isUuid } from '../../utils/scoreKeyUtils';
 
 const ClassTeacherEntry = () => {
   const { user } = useAuth();
@@ -81,36 +82,64 @@ const ClassTeacherEntry = () => {
         const { data, error } = await supabase.from('report_summaries').select('*').eq('school_id', user.schoolId);
         if (data && !error) {
           for (const s of data) {
-            const existing = await db.reportSummaries.where('supabaseId').equals(s.id).first();
+            const existing = await db.reportSummaries.where('supabaseId').equals(s.id).first()
+              || await db.reportSummaries
+                .where('schoolId').equals(String(s.school_id))
+                .filter(ls =>
+                  String(ls.learnerId) === String(s.learner_id) &&
+                  termsMatch(ls.term, s.term) &&
+                  yearsMatch(ls.academicYear, s.academic_year)
+                )
+                .first();
 
-            // Dirty guard: if there's a pending outbox entry for this summary, only patch supabaseId
-            const hasPending = existing ? await db.outbox
-              .filter(o =>
-                o.table === 'report_summaries' &&
-                (o.status === 'pending' || o.status === 'processing') &&
-                o.payload.includes(s.learner_id) &&
-                o.payload.includes(String(s.academic_year)) &&
-                o.payload.includes(String(s.term))
-              )
-              .first() : null;
-
-            if (hasPending) {
-              // Only update supabaseId if it's missing — don't overwrite locally-entered data
+            // Dirty guard: never overwrite unsynced local edits or pending outbox entries
+            if (existing && existing.synced === false) {
               if (!existing.supabaseId) {
                 await db.reportSummaries.update(existing.id, { supabaseId: s.id });
               }
               continue;
             }
 
+            const hasPending = existing ? await db.outbox
+              .filter(o =>
+                o.table === 'report_summaries' &&
+                (o.status === 'pending' || o.status === 'processing') &&
+                o.payload.includes(s.learner_id)
+              )
+              .first() : null;
+
+            if (hasPending) {
+              if (existing && !existing.supabaseId) {
+                await db.reportSummaries.update(existing.id, { supabaseId: s.id });
+              }
+              continue;
+            }
+
             await db.reportSummaries.put({
+              ...(existing || {}),
               id: existing?.id,
-              schoolId: s.school_id, learnerId: s.learner_id, classId: s.class_id,
-              academicYear: s.academic_year, term: s.term,
-              attendancePresent: s.attendance_present, attendanceTotal: s.attendance_total,
-              conduct: s.conduct, attitude: s.attitude,
-              teacherRemark: s.teacher_remark, headteacherRemark: s.headteacher_remark,
-              promotedTo: s.promoted_to, nextTermBegins: s.next_term_begins,
-              feesOwed: s.fees_owed, nextTermBill: s.next_term_bill, synced: true, supabaseId: s.id,
+              schoolId: s.school_id,
+              learnerId: s.learner_id,
+              classId: s.class_id,
+              academicYear: normalizeAcademicYear(s.academic_year),
+              term: normalizeTerm(s.term),
+              attendancePresent: s.attendance_present,
+              attendanceTotal: s.attendance_total,
+              conduct: s.conduct,
+              attitude: s.attitude,
+              teacherRemark: s.teacher_remark,
+              headteacherRemark: s.headteacher_remark,
+              promotedTo: s.promoted_to,
+              nextTermBegins: s.next_term_begins,
+              feesOwed: s.fees_owed,
+              nextTermBill: s.next_term_bill,
+              classAverage: s.class_average ?? existing?.classAverage ?? null,
+              classRank: s.class_rank ?? existing?.classRank ?? null,
+              totalGraded: s.total_graded ?? existing?.totalGraded ?? null,
+              isReleased: s.is_released ?? existing?.isReleased ?? false,
+              updatedAt: s.updated_at,
+              synced: true,
+              supabaseId: s.id,
             });
           }
         }
@@ -145,7 +174,9 @@ const ClassTeacherEntry = () => {
   const activeSummary = useMemo(() => {
     if (!activeLearnerId || !activeLearner || !reportSummaries || !academicYear || !selectedTerm) return null;
     return reportSummaries.find(s =>
-      (s.learnerId === activeLearnerId || s.learnerId === String(activeLearnerId) || (activeLearner.supabaseId && s.learnerId === activeLearner.supabaseId)) && s.academicYear === academicYear && s.term === selectedTerm
+      (s.learnerId === activeLearnerId || s.learnerId === String(activeLearnerId) || (activeLearner.supabaseId && s.learnerId === activeLearner.supabaseId)) &&
+      yearsMatch(s.academicYear, academicYear) &&
+      termsMatch(s.term, selectedTerm)
     );
   }, [activeLearnerId, activeLearner, reportSummaries, academicYear, selectedTerm]);
 
@@ -179,14 +210,18 @@ const ClassTeacherEntry = () => {
     setIsSaving(true);
     const resolvedLearnerId = activeLearner?.supabaseId || activeLearnerId;
 
-    // We merge with activeSummary so we don't overwrite headteacher remarks etc.
+    const cleanAcademicYear = normalizeAcademicYear(academicYear);
+    const cleanTerm = normalizeTerm(selectedTerm);
+    const now = new Date().toISOString();
+
+    // We merge with activeSummary so we don't overwrite headteacher remarks or release status
     const record = {
       ...(activeSummary || {}),
       schoolId: user.schoolId,
       learnerId: resolvedLearnerId,
       classId: Number(selectedClass),
-      academicYear,
-      term: selectedTerm,
+      academicYear: cleanAcademicYear,
+      term: cleanTerm,
       attendancePresent: Number(form.attendancePresent) || 0,
       attendanceTotal: Number(form.attendanceTotal) || 0,
       conduct: form.conduct,
@@ -196,6 +231,7 @@ const ClassTeacherEntry = () => {
       classAverage: activeSummary?.classAverage || activeSummary?.class_average || null,
       classRank: activeSummary?.classRank || activeSummary?.class_rank || null,
       totalGraded: activeSummary?.totalGraded || activeSummary?.total_graded || null,
+      updatedAt: now,
       synced: false,
     };
     
@@ -205,24 +241,22 @@ const ClassTeacherEntry = () => {
     }
 
     try {
-      const savedId = await db.reportSummaries.put(record);
+      await db.reportSummaries.put(record);
 
-      // Enqueue cloud sync (works offline — drains when back online) only if student has valid UUID
-      const isUuid = (val) => typeof val === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(val);
-      
+      // Enqueue cloud sync if student already has a valid UUID; otherwise synced:false
+      // ensures sweepUnsyncedScoresToOutbox / reconcileInsertedRow pushes it automatically once learner syncs!
       if (isUuid(activeLearner?.supabaseId)) {
         const cloud = {
           school_id: user.schoolId,
           learner_id: activeLearner.supabaseId,
           class_id: Number(selectedClass),
-          academic_year: academicYear,
-          term: selectedTerm,
+          academic_year: cleanAcademicYear,
+          term: cleanTerm,
           attendance_present: Number(form.attendancePresent) || 0,
           attendance_total:   Number(form.attendanceTotal)   || 0,
           conduct: form.conduct,
           attitude: form.attitude,
           teacher_remark: form.teacherRemark,
-          // Keep existing headteacher/admin fields
           headteacher_remark: activeSummary?.headteacherRemark || '',
           promoted_to: form.promotedTo,
           next_term_begins: activeSummary?.nextTermBegins || '',
@@ -231,20 +265,15 @@ const ClassTeacherEntry = () => {
           class_average: activeSummary?.classAverage || activeSummary?.class_average || null,
           class_rank: activeSummary?.classRank || activeSummary?.class_rank || null,
           total_graded: activeSummary?.totalGraded || activeSummary?.total_graded || null,
-          updated_at: new Date().toISOString(),
+          is_released: Boolean(activeSummary?.isReleased),
+          updated_at: now,
         };
 
-         if (isUuid(activeSummary?.supabaseId)) {
+        if (isUuid(activeSummary?.supabaseId)) {
           await enqueueSync('update', 'report_summaries', { filter: { id: activeSummary.supabaseId }, data: cloud }, user.schoolId);
-         } else {
-          await enqueueSync('insert', 'report_summaries', cloud, user.schoolId);
-         }
-       }
-
-      // Mark synced:true only if we are online and the outbox can drain immediately,
-      // otherwise leave as synced:false so the SyncEngine marks it after a successful drain.
-      if (navigator.onLine) {
-        await db.reportSummaries.update(savedId, { synced: true });
+        } else {
+          await enqueueSync('upsert', 'report_summaries', { onConflict: 'school_id,learner_id,academic_year,term', rows: [cloud] }, user.schoolId);
+        }
       }
 
       if (isOnline) {

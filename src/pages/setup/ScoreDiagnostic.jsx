@@ -4,8 +4,19 @@ import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../store/AuthContext';
 import { useLiveQuery } from 'dexie-react-hooks';
-import { enqueueSync } from '../../services/syncEngine';
+import { enqueueSync, sweepUnsyncedScoresToOutbox, drainOutbox } from '../../services/syncEngine';
+import { fetchAllPaginated } from '../../services/syncDown';
 import LogoPreloader from '../../components/common/LogoPreloader';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  termKey,
+  yearKey,
+  termsMatch,
+  yearsMatch,
+  buildLearnerCanonicalMap,
+  isUuid
+} from '../../utils/scoreKeyUtils';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 const statusColor = {
@@ -64,10 +75,12 @@ const ScoreDiagnostic = () => {
     if (!schoolId || !navigator.onLine) return;
     setCloudLoading(true);
     try {
-      const { data, error } = await supabase
-        .from('report_scores')
-        .select('learner_id, class_id, subject_id, term, academic_year, total_score, updated_at, ca_scores, exam_score')
-        .eq('school_id', schoolId);
+      const { data, error } = await fetchAllPaginated(() =>
+        supabase
+          .from('report_scores')
+          .select('learner_id, class_id, subject_id, term, academic_year, total_score, class_score, is_submitted, grade, remark, updated_at, ca_scores, exam_score')
+          .eq('school_id', schoolId)
+      );
       if (!error && data) {
         setCloudScores(data);
         setLastFetched(new Date());
@@ -81,34 +94,44 @@ const ScoreDiagnostic = () => {
 
   useEffect(() => { fetchCloudScores(); }, [fetchCloudScores]);
 
-  // ── Build comparison groups ───────────────────────────────────────────────
+  // ── Build comparison groups (canonical learner + normalized term/year keys) ──
   const groups = useMemo(() => {
     if (!localScores || !classes || !subjects || !learners) return [];
 
-    const classMap   = new Map((classes  || []).map(c => [c.id, c.name]));
-    const subjectMap = new Map((subjects || []).map(s => [s.id, s.name]));
+    const classMap   = new Map((classes  || []).map(c => [Number(c.id), c.name]));
+    const subjectMap = new Map((subjects || []).map(s => [Number(s.id), s.name]));
+    const canonicalLearnerMap = buildLearnerCanonicalMap(learners);
+
+    // Index learners
+    const learnerMap = new Map();
+    learners.forEach(l => {
+      if (l.supabaseId) learnerMap.set(String(l.supabaseId), l);
+      learnerMap.set(String(l.id), l);
+    });
+
+    const groupLabels = new Map();
 
     // Index cloud scores
     const cloudIndex = new Map();
     cloudScores.forEach(cs => {
-      const key = `${cs.class_id}|${cs.subject_id}|${cs.term}|${cs.academic_year}`;
+      const cTerm = normalizeTerm(cs.term);
+      const cYear = normalizeAcademicYear(cs.academic_year);
+      const key = `${Number(cs.class_id)}|${Number(cs.subject_id)}|${termKey(cTerm)}|${yearKey(cYear)}`;
+      if (!groupLabels.has(key)) groupLabels.set(key, { term: cTerm, academicYear: cYear });
       if (!cloudIndex.has(key)) cloudIndex.set(key, new Set());
-      cloudIndex.get(key).add(cs.learner_id);
+      const canonLid = canonicalLearnerMap.get(String(cs.learner_id)) || String(cs.learner_id);
+      cloudIndex.get(key).add(canonLid);
     });
 
     // Index local scores
     const localIndex = new Map();
     localScores.forEach(ls => {
-      const key = `${ls.classId}|${ls.subjectId}|${ls.term}|${ls.academicYear}`;
+      const lTerm = normalizeTerm(ls.term);
+      const lYear = normalizeAcademicYear(ls.academicYear);
+      const key = `${Number(ls.classId)}|${Number(ls.subjectId)}|${termKey(lTerm)}|${yearKey(lYear)}`;
+      if (!groupLabels.has(key)) groupLabels.set(key, { term: lTerm, academicYear: lYear });
       if (!localIndex.has(key)) localIndex.set(key, []);
       localIndex.get(key).push(ls);
-    });
-
-    // Index learners
-    const learnerMap = new Map();
-    learners.forEach(l => {
-      if (l.supabaseId) learnerMap.set(l.supabaseId, l);
-      learnerMap.set(String(l.id), l);
     });
 
     // Combine all unique keys
@@ -116,12 +139,15 @@ const ScoreDiagnostic = () => {
     const result = [];
 
     allKeys.forEach(key => {
-      const [classId, subjectId, term, academicYear] = key.split('|');
+      const [classId, subjectId] = key.split('|');
+      const labels = groupLabels.get(key) || { term: '', academicYear: '' };
+      const term = labels.term;
+      const academicYear = labels.academicYear;
       const localEntries  = localIndex.get(key) || [];
       const cloudLearnerIds = cloudIndex.get(key) || new Set();
 
-      // Build per-learner rows
-      const localLearnerIds = new Set(localEntries.map(s => s.learnerId));
+      // Build per-learner rows using canonical learner IDs
+      const localLearnerIds = new Set(localEntries.map(s => canonicalLearnerMap.get(String(s.learnerId)) || String(s.learnerId)));
       const allLearnerIds   = new Set([...localLearnerIds, ...cloudLearnerIds]);
 
       let syncedCount = 0, localOnlyCount = 0, cloudOnlyCount = 0;
@@ -138,7 +164,7 @@ const ScoreDiagnostic = () => {
 
         rows.push({
           learnerId: lid,
-          learnerName: learner?.fullName || `Learner (${lid.slice(0, 8)}…)`,
+          learnerName: learner?.fullName || `Learner (${String(lid).slice(0, 8)}…)`,
           status: rowStatus,
         });
       });
@@ -172,7 +198,7 @@ const ScoreDiagnostic = () => {
         academicYear,
         className:   classMap.get(Number(classId))   || `Class #${classId}`,
         subjectName: subjectMap.get(Number(subjectId)) || `Subject #${subjectId}`,
-        totalLocal:  localEntries.length,
+        totalLocal:  localLearnerIds.size,
         totalCloud:  cloudLearnerIds.size,
         syncedCount,
         localOnlyCount,
@@ -188,7 +214,97 @@ const ScoreDiagnostic = () => {
     return result.sort((a, b) => (order[a.groupStatus] ?? 5) - (order[b.groupStatus] ?? 5));
   }, [localScores, cloudScores, classes, subjects, learners, outboxItems]);
 
-  // ── Force re-sync a group ────────────────────────────────────────────────
+  const [isRepairingAll, setIsRepairingAll] = useState(false);
+
+  // ── Non-destructive repair: heal local keys, pull missing cloud_only scores into Dexie, and upsert local_only scores ──
+  const handleRepairAllKeysAndSync = useCallback(async () => {
+    if (!schoolId) return;
+    setIsRepairingAll(true);
+    try {
+      const schoolLearners = await db.learners
+        .filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId))
+        .toArray();
+      const uuidByLocalId = new Map();
+      for (const l of schoolLearners) {
+        if (l.supabaseId && isUuid(l.supabaseId) && l.id !== undefined) {
+          uuidByLocalId.set(String(l.id), l.supabaseId);
+        }
+      }
+
+      // 1. Heal local db.scores integer learnerIds -> supabaseId & normalize term/year
+      const allLocal = await db.scores.where('schoolId').equals(String(schoolId)).toArray();
+      const seenNatural = new Map();
+      const dupIds = [];
+      for (const s of allLocal) {
+        const healedLid = uuidByLocalId.get(String(s.learnerId)) || s.learnerId;
+        const cleanT = normalizeTerm(s.term);
+        const cleanY = normalizeAcademicYear(s.academicYear);
+        if (healedLid !== s.learnerId || cleanT !== s.term || cleanY !== s.academicYear) {
+          await db.scores.update(s.id, { learnerId: healedLid, term: cleanT, academicYear: cleanY, synced: false });
+          s.learnerId = healedLid;
+          s.term = cleanT;
+          s.academicYear = cleanY;
+          s.synced = false;
+        }
+        const nk = `${healedLid}|${Number(s.subjectId)}|${termKey(cleanT)}|${yearKey(cleanY)}`;
+        if (seenNatural.has(nk)) {
+          dupIds.push(s.id);
+        } else {
+          seenNatural.set(nk, s.id);
+        }
+      }
+      if (dupIds.length > 0) {
+        await db.scores.bulkDelete(dupIds);
+      }
+
+      // 2. Backfill any cloud_only scores into local Dexie so offline Report Cards have 100% parity
+      for (const cs of cloudScores || []) {
+        if (!cs?.learner_id || !cs?.subject_id) continue;
+        const cleanT = normalizeTerm(cs.term);
+        const cleanY = normalizeAcademicYear(cs.academic_year);
+        const nk = `${cs.learner_id}|${Number(cs.subject_id)}|${termKey(cleanT)}|${yearKey(cleanY)}`;
+        if (!seenNatural.has(nk)) {
+          await db.scores.add({
+            learnerId: cs.learner_id,
+            schoolId,
+            classId: cs.class_id,
+            subjectId: cs.subject_id,
+            caScores: cs.ca_scores || [],
+            examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+            classScore: cs.class_score ?? 0,
+            totalScore: cs.total_score ?? 0,
+            grade: cs.grade || '',
+            remark: cs.remark || '',
+            isSubmitted: cs.is_submitted || false,
+            termId: null,
+            term: cleanT,
+            academicYear: cleanY,
+            updatedAt: cs.updated_at,
+            synced: true
+          });
+        }
+      }
+
+      // 3. Reset failed score outbox items and sweep all unsynced local scores via safe row-level upserts
+      await db.outbox
+        .where('status').equals('failed')
+        .filter(o => o.table === 'report_scores')
+        .modify({ status: 'pending', retryCount: 0, errorMessage: null, nextAttemptAt: null });
+
+      await sweepUnsyncedScoresToOutbox(schoolId);
+      if (navigator.onLine) {
+        await drainOutbox();
+        await fetchCloudScores();
+      }
+    } catch (err) {
+      console.error('[Diagnostic] Repair failed:', err);
+      alert(`Repair error: ${err.message}`);
+    } finally {
+      setIsRepairingAll(false);
+    }
+  }, [schoolId, cloudScores, fetchCloudScores]);
+
+  // ── Force re-sync a group (Non-destructive row-level upsert — NEVER delete_insert) ──
   const handleForceSync = useCallback(async (group) => {
     if (!schoolId || !navigator.onLine) {
       alert('You must be online to force a re-sync.');
@@ -199,12 +315,11 @@ const ScoreDiagnostic = () => {
     setSyncResults(prev => ({ ...prev, [key]: null }));
 
     try {
-      // Gather local score entries for this group
       const localEntries = (localScores || []).filter(s =>
-        s.classId === group.classId &&
-        s.subjectId === group.subjectId &&
-        s.term === group.term &&
-        s.academicYear === group.academicYear
+        Number(s.classId) === Number(group.classId) &&
+        Number(s.subjectId) === Number(group.subjectId) &&
+        termsMatch(s.term, group.term) &&
+        yearsMatch(s.academicYear, group.academicYear)
       );
 
       if (localEntries.length === 0) {
@@ -212,47 +327,49 @@ const ScoreDiagnostic = () => {
         return;
       }
 
-      // Build cloud payload
-      const insertData = localEntries.map(s => ({
+      const cleanTerm = normalizeTerm(group.term);
+      const cleanYear = normalizeAcademicYear(group.academicYear);
+
+      const upsertRows = localEntries.map(s => ({
         school_id:    schoolId,
         learner_id:   s.learnerId,
-        class_id:     s.classId,
-        subject_id:   s.subjectId,
+        class_id:     Number(s.classId),
+        subject_id:   Number(s.subjectId),
         ca_scores:    s.caScores || [],
         exam_score:   s.examScore !== '' && s.examScore !== null && s.examScore !== undefined ? Number(s.examScore) : null,
         class_score:  Number(s.classScore) || 0,
-        total_score:  Number(s.totalScore) || null,
+        total_score:  s.totalScore !== '' && s.totalScore !== null && s.totalScore !== undefined ? Number(s.totalScore) : null,
         grade:        s.grade || null,
         remark:       s.remark || null,
         is_submitted: s.isSubmitted || false,
-        academic_year: s.academicYear,
-        term:         s.term,
-        updated_at:   new Date().toISOString(),
+        academic_year: cleanYear,
+        term:         cleanTerm,
+        updated_at:   s.updatedAt || new Date().toISOString(),
       }));
 
       await enqueueSync(
-        'delete_insert',
+        'upsert',
         'report_scores',
         {
-          deleteFilter: {
+          onConflict: 'school_id,learner_id,subject_id,term,academic_year',
+          groupMeta: {
             school_id:    schoolId,
-            class_id:     group.classId,
-            subject_id:   group.subjectId,
-            term:         group.term,
-            academic_year: group.academicYear,
+            class_id:     Number(group.classId),
+            subject_id:   Number(group.subjectId),
+            term:         cleanTerm,
+            academic_year: cleanYear,
           },
-          insertData,
+          rows: upsertRows,
         },
         schoolId
       );
 
       setSyncResults(prev => ({
         ...prev,
-        [key]: { ok: true, msg: `${insertData.length} score(s) queued for upload. Syncing…` }
+        [key]: { ok: true, msg: `${upsertRows.length} score(s) safely queued for row-level upsert. Syncing…` }
       }));
 
-      // Refresh cloud data after a short delay
-      setTimeout(fetchCloudScores, 4000);
+      setTimeout(fetchCloudScores, 3500);
     } catch (err) {
       setSyncResults(prev => ({ ...prev, [key]: { ok: false, msg: `Error: ${err.message}` } }));
     } finally {
@@ -343,6 +460,15 @@ const ScoreDiagnostic = () => {
                 Last fetched: {lastFetched.toLocaleTimeString()}
               </span>
             )}
+            <button
+              onClick={handleRepairAllKeysAndSync}
+              disabled={isRepairingAll || cloudLoading}
+              style={{ display: 'flex', alignItems: 'center', gap: 6, padding: '8px 16px', borderRadius: 10, border: '1px solid #6ee7b7', background: '#ecfdf5', color: '#065f46', fontWeight: 700, fontSize: '0.83rem', cursor: isRepairingAll ? 'wait' : 'pointer', opacity: (isRepairingAll || cloudLoading) ? 0.6 : 1 }}
+              title="Heal local learner IDs, deduplicate local cache, pull missing cloud scores into offline DB, and push all unsynced scores"
+            >
+              <i className={`fas ${isRepairingAll ? 'fa-spinner fa-spin' : 'fa-wand-magic-sparkles'}`} />
+              {isRepairingAll ? 'Repairing & Syncing…' : 'Heal & Sync All'}
+            </button>
             <button
               onClick={fetchCloudScores}
               disabled={cloudLoading || !isOnline}

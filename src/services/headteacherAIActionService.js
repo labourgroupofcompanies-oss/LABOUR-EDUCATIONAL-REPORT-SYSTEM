@@ -456,7 +456,7 @@ export const askRealHeadteacherAI = async (userQuery, schoolId, options = {}) =>
     if (timerId) clearTimeout(timerId);
 
     if (error || !data?.success) {
-      console.warn('[HeadteacherAI] Falling back to local assistant:', error?.message || data?.error);
+      console.warn('[HeadteacherAI] Falling back to local assistant:', error?.message || data?.error, data?.providerErrors || '');
       const fallbackRes = await askHeadteacherAgent(userQuery, cleanSchoolId, { currentRoute });
       return { ...fallbackRes, source: 'offline' };
     }

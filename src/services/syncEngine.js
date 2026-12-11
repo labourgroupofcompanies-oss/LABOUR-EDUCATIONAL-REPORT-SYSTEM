@@ -24,6 +24,17 @@ import { db } from '../lib/db';
 import { supabase } from '../lib/supabase';
 import { ensureAuth } from '../lib/authUtils';
 import { systemErrorTracker } from './systemErrorTracker';
+import {
+  buildOutboxDedupeKey,
+  normalizeTerm,
+  normalizeAcademicYear,
+  termKey,
+  yearKey,
+  termsMatch,
+  yearsMatch,
+  isUuid,
+  toEpochMs
+} from '../utils/scoreKeyUtils';
 
 const MAX_RETRIES = 8;     // Only for true server-side errors, not network errors
 let _isSyncing = false;
@@ -57,36 +68,84 @@ const isNetworkError = (err) => {
  * exists for the same table+operation, replace its payload with the newer one
  * instead of adding another item. Prevents queue bloat from repeated saves.
  */
-const deduplicateOrEnqueue = async (operation, tableName, payload, schoolId) => {
-  if (operation === 'update' || operation === 'delete_insert' || operation === 'delete' || operation === 'upsert') {
-    // Build a stable key from operation + table + filter fields
-    let filterKey = '';
-    try {
-      if (operation === 'update' && payload?.filter) {
-        filterKey = JSON.stringify(payload.filter);
-      } else if (operation === 'delete_insert' && payload?.deleteFilter) {
-        filterKey = JSON.stringify(payload.deleteFilter);
-      } else if (operation === 'delete' && payload?.filter) {
-        filterKey = JSON.stringify(payload.filter);
-      } else if (operation === 'upsert' && (tableName === 'report_schools' || tableName === 'report_settings')) {
-        filterKey = tableName;
-      }
-    } catch (_) {}
+const safeJsonParse = (str) => {
+  try {
+    return typeof str === 'string' ? JSON.parse(str) : str;
+  } catch (_) {
+    return null;
+  }
+};
 
-    if (filterKey) {
+const extractScoreRowsFromPayload = (payload) => {
+  if (!payload) return [];
+  if (Array.isArray(payload)) return payload;
+  if (Array.isArray(payload.rows)) return payload.rows;
+  if (Array.isArray(payload.insertData)) return payload.insertData;
+  return [payload];
+};
+
+const mergePendingScorePayloads = (existingPayloadRaw, incomingPayload) => {
+  const existingPayload = safeJsonParse(existingPayloadRaw);
+  const oldRows = extractScoreRowsFromPayload(existingPayload);
+  const newRows = extractScoreRowsFromPayload(incomingPayload);
+  const byKey = new Map();
+
+  for (const r of [...oldRows, ...newRows]) {
+    if (!r) continue;
+    const k = `${r.school_id || ''}|${r.learner_id || r.local_learner_id || ''}|${r.subject_id || ''}|${termKey(r.term)}|${yearKey(r.academic_year)}`;
+    byKey.set(k, r);
+  }
+
+  const mergedRows = Array.from(byKey.values());
+  if (incomingPayload && !Array.isArray(incomingPayload) && Array.isArray(incomingPayload.rows)) {
+    return {
+      ...incomingPayload,
+      rows: mergedRows
+    };
+  }
+  if (incomingPayload && !Array.isArray(incomingPayload) && Array.isArray(incomingPayload.insertData)) {
+    return {
+      ...incomingPayload,
+      insertData: mergedRows
+    };
+  }
+  return mergedRows;
+};
+
+/**
+ * For update / delete_insert / upsert / delete operations, if an identical pending item
+ * already exists for the same full dedupeKey, merge/replace its payload instead of adding
+ * another item. Uses full deterministic dedupeKey (never 40-char substring truncation)
+ * and never mutates an in-flight 'processing' item.
+ */
+const deduplicateOrEnqueue = async (operation, tableName, payload, schoolId) => {
+  let dedupeKey = '';
+  if (operation === 'update' || operation === 'delete_insert' || operation === 'delete' || operation === 'upsert') {
+    try {
+      dedupeKey = buildOutboxDedupeKey(operation, tableName, payload, schoolId);
+    } catch (_) {
+      dedupeKey = '';
+    }
+
+    if (dedupeKey) {
       const existing = await db.outbox
-        .where('status').anyOf(['pending', 'processing'])
-        .filter(item =>
-          item.operation === operation &&
-          item.table === tableName &&
-          (filterKey === tableName || item.payload.includes(filterKey.slice(1, -1).substring(0, 40)))
-        )
+        .where('status').equals('pending')
+        .filter(item => {
+          if (item.operation !== operation || item.table !== tableName) return false;
+          if (item.dedupeKey) return item.dedupeKey === dedupeKey;
+          const legacyKey = buildOutboxDedupeKey(item.operation, item.table, safeJsonParse(item.payload), item.schoolId);
+          return Boolean(legacyKey && legacyKey === dedupeKey);
+        })
         .first();
 
       if (existing) {
-        // Replace payload of existing item — no new row needed
+        const finalPayload = tableName === 'report_scores'
+          ? mergePendingScorePayloads(existing.payload, payload)
+          : payload;
+
         await db.outbox.update(existing.id, {
-          payload: JSON.stringify(payload),
+          payload: JSON.stringify(finalPayload),
+          dedupeKey,
           status: 'pending',
           retryCount: 0,
           errorMessage: null,
@@ -102,6 +161,7 @@ const deduplicateOrEnqueue = async (operation, tableName, payload, schoolId) => 
     operation,
     table: tableName,
     payload: JSON.stringify(payload),
+    dedupeKey: dedupeKey || null,
     schoolId,
     status: 'pending',
     retryCount: 0,
@@ -144,7 +204,203 @@ const scheduleDrain = (immediate = false) => {
   }
 };
 
-// ─── Drain the outbox ─────────────────────────────────────────────────────────
+/**
+ * Detects phantom/empty score payloads (no CA entries and blank or 0 total without explicit user clear)
+ * so an empty teacher screen can never overwrite existing non-zero scores in Supabase.
+ */
+const isPhantomEmptyScoreLocal = (s) => {
+  if (!s || s.explicitClear) return false;
+  const hasCa = Array.isArray(s.caScores) && s.caScores.some(v => v !== '' && v !== null && v !== undefined);
+  if (hasCa) return false;
+  const hasNonZeroTotal = Number(s.totalScore || 0) > 0 || Number(s.classScore || 0) > 0;
+  if (hasNonZeroTotal) return false;
+  // Empty exam or legacy coerced 0 exam with no CA and 0 total
+  return s.examScore === '' || s.examScore === null || s.examScore === undefined || Number(s.examScore) === 0;
+};
+
+const isPhantomEmptyCloudRow = (r) => {
+  if (!r || r.explicit_clear) return false;
+  const hasCa = Array.isArray(r.ca_scores) && r.ca_scores.some(v => v !== '' && v !== null && v !== undefined);
+  if (hasCa) return false;
+  const hasNonZeroTotal = Number(r.total_score || 0) > 0 || Number(r.class_score || 0) > 0;
+  if (hasNonZeroTotal) return false;
+  return r.exam_score === null || r.exam_score === undefined || r.exam_score === '' || Number(r.exam_score) === 0;
+};
+
+/**
+ * Global sweep: finds any locally saved scores (`db.scores` with `synced === false`)
+ * or report summaries (`db.reportSummaries` with `synced === false`) that are not yet
+ * queued in `db.outbox`, and enqueues them as safe row-level upserts.
+ * Guarantees offline score submissions always sync even if the teacher navigated away from ScoreEntry.
+ */
+export const sweepUnsyncedScoresToOutbox = async (targetSchoolId = null) => {
+  try {
+    const unsyncedScores = await db.scores
+      .filter(s =>
+        s.synced === false &&
+        !isPhantomEmptyScoreLocal(s) &&
+        (!targetSchoolId || String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+      )
+      .toArray();
+
+    if (unsyncedScores.length > 0) {
+      // Group by schoolId + classId + subjectId + term + academicYear
+      const groups = new Map();
+      for (const s of unsyncedScores) {
+        const sid = String(s.schoolId || s.school_id || targetSchoolId || '');
+        if (!sid) continue;
+        const cleanTerm = normalizeTerm(s.term);
+        const cleanYear = normalizeAcademicYear(s.academicYear);
+        if (!cleanTerm || !cleanYear || !s.subjectId) continue;
+
+        let resolvedLearnerId = s.learnerId;
+        if (!isUuid(String(resolvedLearnerId || ''))) {
+          const localL = await db.learners.get(Number(s.learnerId)).catch(() => null);
+          if (!localL || String(localL.schoolId || localL.school_id || '') !== sid) continue;
+          if (localL.supabaseId && isUuid(localL.supabaseId)) {
+            resolvedLearnerId = localL.supabaseId;
+            await db.scores.update(s.id, { learnerId: resolvedLearnerId }).catch(() => null);
+          } else {
+            // Keep integer ID; resolveScoresForeignKeys will resolve/create the learner on drain
+            resolvedLearnerId = String(localL.id);
+          }
+        }
+
+        const examVal = s.examScore;
+        const examScore = (examVal !== '' && examVal !== null && examVal !== undefined)
+          ? Number(examVal)
+          : null;
+        const totalScore = (s.totalScore !== null && s.totalScore !== undefined && s.totalScore !== '')
+          ? Number(s.totalScore)
+          : null;
+
+        const gKey = `${sid}|${Number(s.classId)}|${Number(s.subjectId)}|${termKey(cleanTerm)}|${yearKey(cleanYear)}`;
+        if (!groups.has(gKey)) {
+          groups.set(gKey, {
+            schoolId: sid,
+            groupMeta: {
+              school_id: sid,
+              class_id: Number(s.classId),
+              subject_id: Number(s.subjectId),
+              term: cleanTerm,
+              academic_year: cleanYear
+            },
+            rows: []
+          });
+        }
+
+        groups.get(gKey).rows.push({
+          school_id: sid,
+          learner_id: resolvedLearnerId,
+          class_id: Number(s.classId),
+          subject_id: Number(s.subjectId),
+          ca_scores: Array.isArray(s.caScores) ? s.caScores : [],
+          exam_score: examScore,
+          class_score: Number(s.classScore) || 0,
+          total_score: totalScore,
+          grade: s.grade || null,
+          remark: s.remark || null,
+          is_submitted: Boolean(s.isSubmitted),
+          academic_year: cleanYear,
+          term: cleanTerm,
+          updated_at: s.updatedAt || new Date().toISOString()
+        });
+      }
+
+      for (const grp of groups.values()) {
+        if (grp.rows.length > 0) {
+          await deduplicateOrEnqueue(
+            'upsert',
+            'report_scores',
+            {
+              onConflict: 'school_id,learner_id,subject_id,term,academic_year',
+              groupMeta: grp.groupMeta,
+              rows: grp.rows
+            },
+            grp.schoolId
+          );
+        }
+      }
+    }
+
+    // Also sweep unsynced reportSummaries whose learners already have valid UUIDs
+    const unsyncedSummaries = await db.reportSummaries
+      .filter(rs =>
+        rs.synced === false &&
+        (!targetSchoolId || String(rs.schoolId || rs.school_id || '') === String(targetSchoolId))
+      )
+      .toArray();
+
+    if (unsyncedSummaries.length > 0) {
+      const pendingSummaryItems = await db.outbox
+        .where('status').anyOf(['pending', 'processing'])
+        .filter(i => i.table === 'report_summaries')
+        .toArray();
+      const queuedLearnerSummaryKeys = new Set();
+      for (const pi of pendingSummaryItems) {
+        const parsed = safeJsonParse(pi.payload);
+        const r = parsed?.data || (Array.isArray(parsed?.rows) ? parsed.rows[0] : parsed);
+        if (r?.learner_id) {
+          queuedLearnerSummaryKeys.add(`${r.learner_id}|${termKey(r.term)}|${yearKey(r.academic_year)}`);
+        }
+      }
+
+      for (const ps of unsyncedSummaries) {
+        const sid = String(ps.schoolId || ps.school_id || targetSchoolId || '');
+        if (!sid) continue;
+        let learnerUuid = isUuid(String(ps.learnerId || '')) ? String(ps.learnerId) : null;
+        if (!learnerUuid) {
+          const localL = await db.learners.get(Number(ps.learnerId)).catch(() => null);
+          if (localL?.supabaseId && isUuid(localL.supabaseId)) {
+            learnerUuid = localL.supabaseId;
+            await db.reportSummaries.update(ps.id, { learnerId: learnerUuid }).catch(() => null);
+          }
+        }
+        if (!learnerUuid) continue;
+
+        const cleanTerm = normalizeTerm(ps.term);
+        const cleanYear = normalizeAcademicYear(ps.academicYear);
+        const sumKey = `${learnerUuid}|${termKey(cleanTerm)}|${yearKey(cleanYear)}`;
+        if (queuedLearnerSummaryKeys.has(sumKey)) continue;
+
+        const cloud = {
+          school_id: sid,
+          learner_id: learnerUuid,
+          class_id: Number(ps.classId) || null,
+          academic_year: cleanYear,
+          term: cleanTerm,
+          attendance_present: ps.attendancePresent ?? 0,
+          attendance_total: ps.attendanceTotal ?? 0,
+          conduct: ps.conduct || '',
+          attitude: ps.attitude || '',
+          teacher_remark: ps.teacherRemark || '',
+          headteacher_remark: ps.headteacherRemark || '',
+          promoted_to: ps.promotedTo || '',
+          next_term_begins: ps.nextTermBegins || '',
+          fees_owed: ps.feesOwed || '',
+          next_term_bill: ps.nextTermBill || '',
+          class_average: ps.classAverage ?? null,
+          class_rank: ps.classRank ?? null,
+          total_graded: ps.totalGraded ?? null,
+          is_released: Boolean(ps.isReleased),
+          updated_at: ps.updatedAt || new Date().toISOString()
+        };
+
+        await deduplicateOrEnqueue(
+          'upsert',
+          'report_summaries',
+          {
+            onConflict: 'school_id,learner_id,academic_year,term',
+            rows: [cloud]
+          },
+          sid
+        );
+      }
+    }
+  } catch (sweepErr) {
+    console.warn('[SyncEngine] sweepUnsyncedScoresToOutbox warning:', sweepErr);
+  }
+};
 export const drainOutbox = async (ignoreOnlineCheck = false) => {
   if (_isSyncing) return;
   if (!ignoreOnlineCheck && !navigator.onLine) return;
@@ -181,6 +437,9 @@ export const drainOutbox = async (ignoreOnlineCheck = false) => {
         currentSchoolId = session?.schoolId ? String(session.schoolId) : null;
       }
     } catch (_) {}
+
+    // Sweep any locally saved unsynced scores/summaries into db.outbox before draining
+    await sweepUnsyncedScoresToOutbox(currentSchoolId);
 
     // Load pending items (skip ones with a future nextAttemptAt, or items from a different school)
     const now = new Date().toISOString();
@@ -442,6 +701,14 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
 
       if (cloudLearnerId) {
         learnerMap.set(lId, cloudLearnerId);
+        // Heal local db.scores if lId was a local Dexie integer ID
+        if (String(lId) !== String(cloudLearnerId)) {
+          try {
+            await db.scores
+              .filter(s => String(s.learnerId) === String(lId) && String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+              .modify({ learnerId: cloudLearnerId });
+          } catch (_) {}
+        }
       }
     } catch (lErr) {
       console.warn(`[SyncEngine] Learner reconciliation error for ${lId}:`, lErr);
@@ -476,6 +743,225 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
   } : deleteFilter;
 
   return { rows: resolvedRows, deleteFilter: resolvedFilter };
+};
+
+/**
+ * Non-destructive row-level upsert for `report_scores`.
+ * NEVER performs a class-wide delete (`deleteFilter`).
+ * Works both with `uq_report_scores_natural_key` (`ON CONFLICT`) AND seamlessly falls back
+ * to targeted select-then-update/insert per learner if the DB constraint hasn't been applied yet.
+ */
+const upsertReportScoresSafely = async (rawRows, groupMeta, item) => {
+  const inputRows = (rawRows || []).filter(Boolean).map(r => ({
+    ...r,
+    term: normalizeTerm(r.term || groupMeta?.term || ''),
+    academic_year: normalizeAcademicYear(r.academic_year || groupMeta?.academic_year || '')
+  }));
+
+  if (inputRows.length === 0) {
+    return { error: null, syncedRows: [] };
+  }
+
+  // 1. Deduplicate in-memory by natural key (last write wins)
+  const dedupedMap = new Map();
+  for (const row of inputRows) {
+    const key = `${row.school_id}_${row.learner_id}_${row.subject_id}_${yearKey(row.academic_year)}_${termKey(row.term)}`;
+    dedupedMap.set(key, row);
+  }
+  const dedupedRows = Array.from(dedupedMap.values());
+
+  // 2. Resolve foreign keys (subjects, classes, learners)
+  const resolved = await resolveScoresForeignKeys(dedupedRows, groupMeta, item.schoolId);
+  let cleanRows = resolved.rows;
+
+  // Identify any rows whose local school learner still couldn't resolve (e.g. transient auth/network error)
+  const targetSchoolId = item.schoolId || groupMeta?.school_id || dedupedRows[0]?.school_id;
+  const unresolvedLocalRows = [];
+  if (cleanRows.length < dedupedRows.length) {
+    const resolvedInputIds = new Set(cleanRows.map(r => String(r.learner_id)));
+    for (const orig of dedupedRows) {
+      if (resolvedInputIds.has(String(orig.learner_id))) continue;
+      const localL = await db.learners.get(orig.learner_id).catch(() => null)
+        || await db.learners.get(Number(orig.learner_id)).catch(() => null)
+        || await db.learners.where('supabaseId').equals(String(orig.learner_id)).first().catch(() => null);
+      if (localL && String(localL.schoolId || localL.school_id || '') === String(targetSchoolId)) {
+        unresolvedLocalRows.push(orig);
+      }
+    }
+  }
+
+  if (cleanRows.length === 0) {
+    if (unresolvedLocalRows.length > 0) {
+      return {
+        error: new Error('PENDING_LEARNER_SYNC: score rows await cloud learner reconciliation'),
+        syncedRows: [],
+        remainingRows: unresolvedLocalRows
+      };
+    }
+    return { error: null, syncedRows: [] };
+  }
+
+  // 2b. Empty-Portal Overwrite Shield:
+  // If any incoming row is completely blank/0 without `explicit_clear`, check if Supabase already holds
+  // non-zero marks for that learner+subject+term+year (visible to Headteacher) and refuse to overwrite them!
+  const candidateBlankRows = cleanRows.filter(isPhantomEmptyCloudRow);
+  if (candidateBlankRows.length > 0) {
+    try {
+      const blankLearnerIds = [...new Set(candidateBlankRows.map(r => r.learner_id).filter(Boolean))];
+      const sample = candidateBlankRows[0];
+      if (blankLearnerIds.length > 0 && sample?.school_id && sample?.subject_id) {
+        const { data: existingNonZero } = await supabase
+          .from('report_scores')
+          .select('learner_id, total_score, class_score')
+          .eq('school_id', sample.school_id)
+          .eq('subject_id', sample.subject_id)
+          .eq('term', sample.term)
+          .eq('academic_year', sample.academic_year)
+          .in('learner_id', blankLearnerIds);
+
+        if (Array.isArray(existingNonZero) && existingNonZero.length > 0) {
+          const protectedLearners = new Set(
+            existingNonZero
+              .filter(er => Number(er.total_score || 0) > 0 || Number(er.class_score || 0) > 0)
+              .map(er => String(er.learner_id))
+          );
+          if (protectedLearners.size > 0) {
+            console.warn(`[SyncEngine] 🛡️ Shielded ${protectedLearners.size} existing cloud score(s) from being overwritten by an empty local row.`);
+            cleanRows = cleanRows.filter(r => !(isPhantomEmptyCloudRow(r) && protectedLearners.has(String(r.learner_id))));
+          }
+        }
+      }
+    } catch (_) {}
+  }
+
+  // Strip client-only helper flag `explicit_clear` before sending to PostgREST
+  cleanRows = cleanRows.map(r => {
+    if (!Object.prototype.hasOwnProperty.call(r, 'explicit_clear')) return r;
+    const copy = { ...r };
+    delete copy.explicit_clear;
+    return copy;
+  });
+
+  if (cleanRows.length === 0) {
+    return { error: null, syncedRows: [] };
+  }
+
+  // 3. Primary path: atomic ON CONFLICT upsert on natural key
+  const conflictSpec = { onConflict: 'school_id,learner_id,subject_id,term,academic_year' };
+  let rowsToWrite = cleanRows;
+  let { error: upErr } = await supabase.from('report_scores').upsert(rowsToWrite, conflictSpec);
+
+  // Strip unknown columns if PostgREST reports PGRST204 / 42703
+  let stripAttempts = 0;
+  while (
+    upErr &&
+    stripAttempts < 4 &&
+    (upErr.code === 'PGRST204' || upErr.code === '42703' || String(upErr.message || '').includes('Could not find the') || String(upErr.message || '').includes('does not exist'))
+  ) {
+    stripAttempts++;
+    const colMatch = (upErr.message || '').match(/Could not find the '([^']+)' column/i)
+      || (upErr.message || '').match(/column "([^"]+)" of relation/i);
+    const badCol = colMatch ? colMatch[1] : null;
+    if (!badCol) break;
+    console.warn(`[SyncEngine] 🔄 Stripping unknown column '${badCol}' from report_scores upsert...`);
+    rowsToWrite = rowsToWrite.map(r => {
+      const c = { ...r };
+      delete c[badCol];
+      return c;
+    });
+    const retry = await supabase.from('report_scores').upsert(rowsToWrite, conflictSpec);
+    upErr = retry.error;
+  }
+
+  // 4. Fallback path if DB hasn't run 20261211_harden_report_scores.sql yet (42P10) or unique conflict (23505)
+  const needsRowLevelFallback = upErr && (
+    upErr.code === '42P10' ||
+    upErr.code === '23505' ||
+    String(upErr.message || '').toLowerCase().includes('on conflict') ||
+    String(upErr.message || '').toLowerCase().includes('unique or exclusion constraint') ||
+    String(upErr.message || '').toLowerCase().includes('duplicate')
+  );
+
+  if (needsRowLevelFallback) {
+    console.log('[SyncEngine] 🔄 Executing non-destructive per-learner select/update/insert fallback on report_scores...');
+    let fallbackErr = null;
+    for (const r of rowsToWrite) {
+      const { data: existingList, error: selErr } = await supabase
+        .from('report_scores')
+        .select('id, updated_at')
+        .eq('school_id', r.school_id)
+        .eq('learner_id', r.learner_id)
+        .eq('subject_id', r.subject_id)
+        .eq('academic_year', r.academic_year)
+        .eq('term', r.term)
+        .order('updated_at', { ascending: false });
+
+      if (selErr) {
+        fallbackErr = selErr;
+        break;
+      }
+
+      if (existingList && existingList.length > 0) {
+        const primaryId = existingList[0].id;
+        const { error: updErr } = await supabase
+          .from('report_scores')
+          .update(r)
+          .eq('id', primaryId);
+        if (updErr) {
+          fallbackErr = updErr;
+          break;
+        }
+        // Clean up any pre-migration exact duplicate rows for this single learner+subject+term+year
+        if (existingList.length > 1) {
+          const dupIds = existingList.slice(1).map(x => x.id).filter(Boolean);
+          if (dupIds.length > 0) {
+            await supabase.from('report_scores').delete().in('id', dupIds);
+          }
+        }
+      } else {
+        const { error: insErr } = await supabase
+          .from('report_scores')
+          .insert([r]);
+        if (insErr) {
+          fallbackErr = insErr;
+          break;
+        }
+      }
+    }
+    upErr = fallbackErr;
+  }
+
+  if (!upErr && unresolvedLocalRows.length > 0) {
+    return {
+      error: new Error('PENDING_LEARNER_SYNC: partial batch synced, remaining rows await learner sync'),
+      syncedRows: rowsToWrite,
+      remainingRows: unresolvedLocalRows
+    };
+  }
+
+  return { error: upErr, syncedRows: upErr ? [] : rowsToWrite };
+};
+
+const markLocalScoresSynced = async (syncedRows = []) => {
+  if (!syncedRows || syncedRows.length === 0) return;
+  try {
+    for (const r of syncedRows) {
+      if (!r?.school_id || !r?.learner_id || !r?.subject_id) continue;
+      const syncedMs = toEpochMs(r.updated_at);
+      await db.scores
+        .where('schoolId').equals(String(r.school_id))
+        .filter(s =>
+          (String(s.learnerId) === String(r.learner_id)) &&
+          Number(s.subjectId) === Number(r.subject_id) &&
+          termsMatch(s.term, r.term) &&
+          yearsMatch(s.academicYear, r.academic_year) &&
+          (!syncedMs || !toEpochMs(s.updatedAt) || toEpochMs(s.updatedAt) <= syncedMs)
+        )
+        .modify({ synced: true });
+    }
+  } catch (markErr) {
+    console.warn('[SyncEngine] Failed to mark scores as synced in Dexie (non-fatal):', markErr);
+  }
 };
 
 // ─── Execute a single outbox operation ────────────────────────────────────────
@@ -628,122 +1114,87 @@ async function processSingleItem(item) {
       }
 
       case 'delete_insert': {
+        if (item.table === 'report_scores') {
+          // Legacy safety upgrade: NEVER execute class-wide DELETE on report_scores!
+          // Route all queued report_scores mutations through non-destructive row-level upsert.
+          const rawRows = extractScoreRowsFromPayload(payload);
+          const res = await upsertReportScoresSafely(rawRows, payload?.deleteFilter || payload?.groupMeta, item);
+          await markLocalScoresSynced(res.syncedRows);
+          if (res.remainingRows && res.remainingRows.length > 0) {
+            await db.outbox.update(item.id, {
+              operation: 'upsert',
+              payload: JSON.stringify({
+                onConflict: 'school_id,learner_id,subject_id,term,academic_year',
+                groupMeta: payload?.deleteFilter || payload?.groupMeta,
+                rows: res.remainingRows
+              })
+            });
+          }
+          opError = res.error;
+          break;
+        }
+
         const rows = payload.insertData || [];
-        // Deduplicate in-memory by primary business key
         const seen = new Set();
-        let cleanRows = [];
+        const cleanRows = [];
         for (const row of rows) {
-          const key = item.table === 'report_scores'
-            ? `${row.school_id}_${row.learner_id}_${row.subject_id}_${row.academic_year}_${row.term}`
-            : JSON.stringify(row);
+          const key = JSON.stringify(row);
           if (!seen.has(key)) {
             seen.add(key);
             cleanRows.push(row);
           }
         }
 
-        // If report_scores, pre-resolve foreign keys (subject_id, class_id, learner_id)
-        if (item.table === 'report_scores') {
-          const resolved = await resolveScoresForeignKeys(cleanRows, payload.deleteFilter, item.schoolId);
-          cleanRows = resolved.rows;
-          payload.deleteFilter = resolved.deleteFilter;
+        // Guard: never delete existing cloud rows if replacement payload is empty
+        if (cleanRows.length === 0) {
+          await db.outbox.delete(item.id);
+          return true;
         }
 
-        // 1. Delete matching existing rows
         let delQ = supabase.from(item.table).delete();
         Object.entries(payload.deleteFilter || {}).forEach(([k, v]) => {
           delQ = Array.isArray(v) ? delQ.in(k, v) : delQ.eq(k, v);
         });
         const { error: delErr } = await delQ;
-
-        if (item.table === 'report_scores' && cleanRows.length === 0) {
-          console.log(`[SyncEngine] 🗑️ Outbox item ${item.id} has no valid score rows with confirmed cloud references. Safely completing.`);
-          await db.outbox.delete(item.id);
-          return true;
-        }
-
-        if (cleanRows.length > 0) {
-          // 2. Pre-delete existing score rows for these learners/subject/term to ensure 100% clean insert
-          if (item.table === 'report_scores') {
-            const learnerIds = cleanRows.map(r => r.learner_id).filter(Boolean);
-            const targetSubjectId = payload.deleteFilter?.subject_id || cleanRows[0]?.subject_id;
-            const targetTerm = payload.deleteFilter?.term || cleanRows[0]?.term;
-            const targetYear = payload.deleteFilter?.academic_year || cleanRows[0]?.academic_year;
-            const targetSchoolId = item.schoolId || payload.deleteFilter?.school_id || cleanRows[0]?.school_id;
-
-            if (learnerIds.length > 0 && targetSubjectId && targetSchoolId) {
-              try {
-                let lDelQ = supabase.from('report_scores').delete()
-                  .eq('school_id', targetSchoolId)
-                  .eq('subject_id', targetSubjectId)
-                  .in('learner_id', learnerIds);
-                if (targetTerm) lDelQ = lDelQ.eq('term', targetTerm);
-                if (targetYear) lDelQ = lDelQ.eq('academic_year', targetYear);
-                await lDelQ;
-              } catch (_) {}
-            }
-          }
-
-          // 3. Clean upsert (handles conflicts automatically without 409 errors)
-          let { error: insErr } = await supabase.from(item.table).upsert(cleanRows);
-
-          // 4. If unique constraint or duplicate occurs, heal row-by-row (exclude foreign key errors 23503)
-          const isFkErr = insErr && (
-            insErr.code === '23503' ||
-            String(insErr.message || '').toLowerCase().includes('foreign key') ||
-            String(insErr.message || '').includes('23503')
-          );
-
-          const isUniqueConflict = !isFkErr && insErr && (
-            insErr.code === '23505' ||
-            String(insErr.message || '').toLowerCase().includes('duplicate') ||
-            String(insErr.message || '').toLowerCase().includes('unique') ||
-            String(insErr.message || '').toLowerCase().includes('already exists')
-          );
-
-          if (isUniqueConflict) {
-            console.log(`[SyncEngine] 🔄 Healing unique conflict on ${item.table} via targeted update & upsert...`);
-            let hasFailures = false;
-            for (const r of cleanRows) {
-              if (item.table === 'report_scores') {
-                try {
-                  const { data: existingScore } = await supabase.from('report_scores')
-                    .select('id')
-                    .eq('school_id', r.school_id)
-                    .eq('learner_id', r.learner_id)
-                    .eq('subject_id', r.subject_id)
-                    .eq('academic_year', r.academic_year)
-                    .eq('term', r.term)
-                    .maybeSingle();
-
-                  if (existingScore?.id) {
-                    const { error: updErr } = await supabase.from('report_scores').update(r).eq('id', existingScore.id);
-                    if (updErr) hasFailures = true;
-                    continue;
-                  }
-                } catch (_) {}
-              }
-              const { error: singleErr } = await supabase.from(item.table).upsert(r);
-              if (singleErr) {
-                hasFailures = true;
-              }
-            }
-            if (!hasFailures) insErr = null;
-          }
-
-          opError = insErr;
-        } else {
+        if (delErr) {
           opError = delErr;
+          break;
         }
+
+        const { error: insErr } = await supabase.from(item.table).upsert(cleanRows);
+        opError = insErr;
         break;
       }
 
       case 'upsert': {
-        const rows = Array.isArray(payload) ? payload : [payload];
-        const upsertOpts = item.table === 'report_daily_logs' 
-          ? { onConflict: 'school_id,learner_id,date' } 
-          : (payload?.onConflict ? { onConflict: payload.onConflict } : undefined);
-        let { error } = await supabase.from(item.table).upsert(rows, upsertOpts);
+        if (item.table === 'report_scores') {
+          const rawRows = extractScoreRowsFromPayload(payload);
+          const res = await upsertReportScoresSafely(rawRows, payload?.groupMeta || payload?.deleteFilter, item);
+          await markLocalScoresSynced(res.syncedRows);
+          if (res.remainingRows && res.remainingRows.length > 0) {
+            await db.outbox.update(item.id, {
+              payload: JSON.stringify({
+                onConflict: 'school_id,learner_id,subject_id,term,academic_year',
+                groupMeta: payload?.groupMeta || payload?.deleteFilter,
+                rows: res.remainingRows
+              })
+            });
+          }
+          opError = res.error;
+          break;
+        }
+
+        const rows = Array.isArray(payload)
+          ? payload
+          : (Array.isArray(payload?.rows) ? payload.rows : [payload]);
+        const defaultConflict = item.table === 'report_daily_logs'
+          ? 'school_id,learner_id,date'
+          : (item.table === 'report_summaries' ? 'school_id,learner_id,academic_year,term' : null);
+        const conflictKey = payload?.onConflict || defaultConflict;
+        const upsertOpts = conflictKey ? { onConflict: conflictKey } : undefined;
+
+        let rowsToWrite = rows;
+        let { data: upData, error } = await supabase.from(item.table).upsert(rowsToWrite, upsertOpts).select();
 
         // Self-heal: If schema error / unknown column (PGRST204), extract column name, strip and retry
         if (error && (error.code === 'PGRST204' || String(error.message || '').includes('schema cache') || String(error.message || '').includes('Could not find the'))) {
@@ -751,14 +1202,35 @@ async function processSingleItem(item) {
           if (match && match[1]) {
             const badCol = match[1];
             console.warn(`[SyncEngine] 🔄 Stripping unknown column '${badCol}' from ${item.table} and retrying upsert...`);
-            const cleanedRows = rows.map(r => {
+            rowsToWrite = rowsToWrite.map(r => {
               const copy = { ...r };
               delete copy[badCol];
               return copy;
             });
-            const retryRes = await supabase.from(item.table).upsert(cleanedRows, upsertOpts);
+            const retryRes = await supabase.from(item.table).upsert(rowsToWrite, upsertOpts).select();
+            upData = retryRes.data;
             error = retryRes.error;
           }
+        }
+
+        if (!error && item.table === 'report_summaries') {
+          try {
+            const syncedSummaryRows = Array.isArray(upData) && upData.length > 0 ? upData : rowsToWrite;
+            for (const sr of syncedSummaryRows) {
+              if (!sr?.school_id || !sr?.learner_id) continue;
+              await db.reportSummaries
+                .where('schoolId').equals(String(sr.school_id))
+                .filter(ls =>
+                  String(ls.learnerId) === String(sr.learner_id) &&
+                  termsMatch(ls.term, sr.term) &&
+                  yearsMatch(ls.academicYear, sr.academic_year)
+                )
+                .modify(ls => {
+                  ls.synced = true;
+                  if (sr.id) ls.supabaseId = sr.id;
+                });
+            }
+          } catch (_) {}
         }
 
         opError = error;
@@ -780,8 +1252,8 @@ async function processSingleItem(item) {
     // ── Self-heal: Foreign key constraint ────────────────────────────────
     opError = await healForeignKey(opError, item, payload);
 
-    // ── Auto-discard: Invalid UUID / bad schema column ───────────────────
-    if (opError && (
+    // ── Auto-discard: Invalid UUID / bad schema column (NEVER silently discard report_scores!) ──
+    if (item.table !== 'report_scores' && opError && (
       opError.code === '22P02' ||
       String(opError.message || opError).toLowerCase().includes('invalid input syntax for type uuid')
     )) {
@@ -789,7 +1261,7 @@ async function processSingleItem(item) {
       opError = null;
     }
 
-    if (opError && (
+    if (item.table !== 'report_scores' && opError && (
       opError.code === 'PGRST204' ||
       String(opError.message || opError).toLowerCase().includes('schema cache') ||
       String(opError.message || opError).toLowerCase().includes('could not find the')
@@ -798,8 +1270,8 @@ async function processSingleItem(item) {
       opError = null;
     }
 
-    // ── Auto-discard: 403 Forbidden / Row Level Security Violation ───────────
-    if (opError && (
+    // ── Auto-discard: 403 Forbidden / Row Level Security Violation (NEVER silently discard report_scores!) ──
+    if (item.table !== 'report_scores' && opError && (
       opError.code === '42501' ||
       opError.status === 403 ||
       String(opError.message || opError).toLowerCase().includes('row-level security') ||
@@ -819,22 +1291,21 @@ async function processSingleItem(item) {
     console.log(`[SyncEngine] ✅ ${item.operation} → ${item.table}`);
 
     if (item.table === 'report_scores') {
+      await markLocalScoresSynced(extractScoreRowsFromPayload(payload));
+    } else if (item.table === 'report_summaries') {
       try {
-        const rows = payload.insertData || (Array.isArray(payload) ? payload : [payload]);
-        for (const r of rows) {
-          if (r.school_id && r.learner_id && r.subject_id) {
-            await db.scores
-              .where('classId').equals(Number(r.class_id))
-              .filter(s => (s.learnerId === r.learner_id || String(s.learnerId) === String(r.learner_id)) &&
-                           Number(s.subjectId) === Number(r.subject_id) &&
-                           s.term === r.term &&
-                           s.academicYear === r.academic_year)
-              .modify({ synced: true });
-          }
+        const sr = payload?.data || (Array.isArray(payload?.rows) ? payload.rows[0] : (Array.isArray(payload) ? payload[0] : payload));
+        if (sr?.school_id && sr?.learner_id) {
+          await db.reportSummaries
+            .where('schoolId').equals(String(sr.school_id))
+            .filter(ls =>
+              String(ls.learnerId) === String(sr.learner_id) &&
+              termsMatch(ls.term, sr.term) &&
+              yearsMatch(ls.academicYear, sr.academic_year)
+            )
+            .modify({ synced: true });
         }
-      } catch (markErr) {
-        console.warn('[SyncEngine] Failed to mark scores as synced in Dexie (non-fatal):', markErr);
-      }
+      } catch (_) {}
     }
 
     return true;
@@ -1406,8 +1877,8 @@ const healForeignKey = async (opError, item, payload) => {
         } catch (_) {}
 
         if (validRows.length === 0) {
-          if ((item.retryCount || 0) >= 2 || (!hasPendingLocalLearners && !queryEncounteredErrors)) {
-            console.log(`[SyncEngine] 🗑️ All score rows reference missing entities or max retries reached for item ${item.id} — safely discarding item to unblock sync.`);
+          if (!hasPendingLocalLearners && !queryEncounteredErrors && (item.retryCount || 0) >= 6) {
+            console.log(`[SyncEngine] 🗑️ All score rows reference permanently missing entities for item ${item.id} — clearing item.`);
             await db.outbox.delete(item.id).catch(() => null);
             return null;
           }
@@ -1415,26 +1886,13 @@ const healForeignKey = async (opError, item, payload) => {
           return opError;
         }
 
-        if (item.operation === 'delete_insert') {
-          let delQ = supabase.from(item.table).delete();
-          Object.entries(payload.deleteFilter || {}).forEach(([k, v]) => {
-            delQ = Array.isArray(v) ? delQ.in(k, v) : delQ.eq(k, v);
-          });
-          await delQ;
-          const { error: retryErr } = await supabase.from(item.table).upsert(validRows);
-          if (!retryErr) {
-            await db.outbox.delete(item.id).catch(() => null);
-            return null;
-          }
-          return retryErr;
-        } else {
-          const { error: retryErr } = await supabase.from(item.table).upsert(validRows);
-          if (!retryErr) {
-            await db.outbox.delete(item.id).catch(() => null);
-            return null;
-          }
-          return retryErr;
+        const safeRes = await upsertReportScoresSafely(validRows, payload?.groupMeta || payload?.deleteFilter, item);
+        await markLocalScoresSynced(safeRes.syncedRows);
+        if (!safeRes.error) {
+          await db.outbox.delete(item.id).catch(() => null);
+          return null;
         }
+        return safeRes.error;
       }
     }
 
@@ -1636,17 +2094,23 @@ if (typeof window !== 'undefined') {
     }
   });
 
-  // ── Heartbeat: every 30 seconds, retry any lingering items ───────────────
+  // ── Heartbeat: every 30 seconds, retry any lingering items or unsynced local scores ──
   setInterval(async () => {
     if (!navigator.onLine) return;
     try {
-      const total = await db.outbox.where('status').anyOf(['pending', 'failed']).count();
+      const [outboxTotal, unsyncedScoreTotal, unsyncedSummaryTotal] = await Promise.all([
+        db.outbox.where('status').anyOf(['pending', 'failed']).count(),
+        db.scores.filter(s => s.synced === false).count(),
+        db.reportSummaries.filter(rs => rs.synced === false).count()
+      ]);
+      const total = outboxTotal + unsyncedScoreTotal + unsyncedSummaryTotal;
       if (total > 0) {
-        console.log(`[SyncEngine] ♻️ Heartbeat: ${total} item(s) waiting — draining...`);
-        // Reset failed items on every heartbeat so they always get another chance
-        await db.outbox
-          .where('status').equals('failed')
-          .modify({ status: 'pending', retryCount: 0, errorMessage: null, nextAttemptAt: null });
+        console.log(`[SyncEngine] ♻️ Heartbeat: ${outboxTotal} outbox + ${unsyncedScoreTotal} score(s) + ${unsyncedSummaryTotal} summary(ies) waiting — draining...`);
+        if (outboxTotal > 0) {
+          await db.outbox
+            .where('status').equals('failed')
+            .modify({ status: 'pending', retryCount: 0, errorMessage: null, nextAttemptAt: null });
+        }
         scheduleDrain(true);
       }
     } catch (e) {
