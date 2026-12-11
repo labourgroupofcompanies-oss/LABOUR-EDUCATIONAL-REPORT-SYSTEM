@@ -43,14 +43,8 @@ const Login = () => {
 
 
 
-  // Redirect if already logged in (wait while activation welcome screen is showing)
-  useEffect(() => {
-    if (user && !showActivation) {
-      navigate('/');
-    }
-  }, [user, showActivation, navigate]);
-
   // Portal Activation States (supports deep links: ?activate=1&email=...&code=...)
+  // MUST be declared before the redirect useEffect below to prevent Temporal Dead Zone ReferenceError!
   const [activationInit] = useState(() => {
     try {
       const p = new URLSearchParams(window.location.search);
@@ -64,6 +58,13 @@ const Login = () => {
     }
   });
   const [showActivation, setShowActivation] = useState(activationInit.open);
+
+  // Redirect if already logged in (wait while activation welcome screen is showing)
+  useEffect(() => {
+    if (user && !showActivation) {
+      navigate('/');
+    }
+  }, [user, showActivation, navigate]);
 
   // Forgot Password States
   const [showForgotPassword, setShowForgotPassword] = useState(false);

@@ -361,8 +361,74 @@ if (typeof window !== 'undefined' && navigator.storage?.persist) {
 }
 
 
+// Auto-recover once if a newly deployed build invalidates a lazy-loaded Vite asset chunk
+if (typeof window !== 'undefined') {
+  window.addEventListener('vite:preloadError', (event) => {
+    event.preventDefault?.();
+    const reloadFlag = 'labour_edu_chunk_reload_ts';
+    const last = Number(sessionStorage.getItem(reloadFlag) || 0);
+    if (Date.now() - last > 15000) {
+      sessionStorage.setItem(reloadFlag, String(Date.now()));
+      window.location.reload();
+    }
+  });
+}
+
+class RootErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'An unexpected UI error occurred.'
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('[RootErrorBoundary] Caught render crash:', error, info);
+  }
+
+  handleHardRefresh = async () => {
+    try {
+      if ('serviceWorker' in navigator) {
+        const regs = await navigator.serviceWorker.getRegistrations();
+        await Promise.all(regs.map(r => r.update().catch(() => null)));
+      }
+    } catch (_) {}
+    window.location.reload();
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#FAFAFA', padding: '1.5rem', fontFamily: 'Inter, system-ui, sans-serif' }}>
+          <div style={{ background: '#FFFFFF', border: '1px solid #E4E4E7', borderRadius: '18px', padding: '2rem', maxWidth: '440px', width: '100%', boxShadow: '0 12px 30px rgba(9,9,11,0.06)', textAlign: 'center' }}>
+            <h3 style={{ margin: '0 0 0.5rem', color: '#09090B', fontSize: '1.15rem', fontWeight: 800 }}>Application Refresh Needed</h3>
+            <p style={{ margin: '0 0 1.25rem', color: '#52525B', fontSize: '0.86rem', lineHeight: 1.5 }}>
+              A new update or temporary browser state interrupted rendering. Your saved records are safe.
+            </p>
+            <button
+              type="button"
+              onClick={this.handleHardRefresh}
+              style={{ background: '#09090B', color: '#FFFFFF', border: 'none', borderRadius: '10px', padding: '0.7rem 1.4rem', fontSize: '0.86rem', fontWeight: 700, cursor: 'pointer', width: '100%' }}
+            >
+              Reload Application
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 ReactDOM.createRoot(document.getElementById('root')).render(
   <React.StrictMode>
-    <App />
+    <RootErrorBoundary>
+      <App />
+    </RootErrorBoundary>
   </React.StrictMode>,
 )
