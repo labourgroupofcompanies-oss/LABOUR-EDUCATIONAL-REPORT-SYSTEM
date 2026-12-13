@@ -60,14 +60,15 @@ export const useSchoolSetup = () => {
               continue;
             }
 
-            // Find if there is a local class with the same name (case-insensitive, trimmed)
-            const localByName = localClasses.find(c => c.name.toLowerCase().trim() === rc.name.toLowerCase().trim());
+            // Only remap by name when localByName was an offline-only temporary ID (NOT another valid remote class ID!)
+            const localByName = localClasses.find(c => !remoteIds.has(c.id) && c.name && c.name.toLowerCase().trim() === rc.name.toLowerCase().trim());
             
             if (localByName) {
               if (localByName.id !== rc.id) {
                 const oldId = localByName.id;
                 const newId = rc.id;
-                console.log(`[Setup Sync] Reconciling duplicate Class name: "${rc.name}" (Old ID: ${oldId} -> New ID: ${newId})`);
+                localByName.id = newId;
+                console.log(`[Setup Sync] Reconciling offline Class name: "${rc.name}" (Old ID: ${oldId} -> New ID: ${newId})`);
                 
                 // Update related local records referencing the old class ID strictly for THIS school
                 const relatedLearners = await db.learners
@@ -120,6 +121,8 @@ export const useSchoolSetup = () => {
                   category: rc.category,
                   createdAt: rc.created_at
                 });
+              } else if (localById.name !== rc.name || localById.teachingMode !== rc.teaching_mode || localById.category !== rc.category) {
+                await db.classes.update(rc.id, { name: rc.name, teachingMode: rc.teaching_mode, category: rc.category });
               }
             }
           }
@@ -161,14 +164,15 @@ export const useSchoolSetup = () => {
               continue;
             }
 
-            // Find if there is a local subject with the same name (case-insensitive, trimmed)
-            const localByName = localSubjects.find(s => s.name.toLowerCase().trim() === rs.name.toLowerCase().trim());
+            // Only remap by name when localByName was an offline-only temporary ID (NOT another valid remote subject ID!)
+            const localByName = localSubjects.find(s => !remoteIds.has(s.id) && s.name && s.name.toLowerCase().trim() === rs.name.toLowerCase().trim());
             
             if (localByName) {
               if (localByName.id !== rs.id) {
                 const oldId = localByName.id;
                 const newId = rs.id;
-                console.log(`[Setup Sync] Reconciling duplicate Subject name: "${rs.name}" (Old ID: ${oldId} -> New ID: ${newId})`);
+                localByName.id = newId;
+                console.log(`[Setup Sync] Reconciling offline Subject name: "${rs.name}" (Old ID: ${oldId} -> New ID: ${newId})`);
                 
                 // Update related local records referencing the old subject ID
                 const relatedScores = await db.scores.where('subjectId').equals(oldId).toArray();
@@ -231,6 +235,8 @@ export const useSchoolSetup = () => {
                   name: rs.name,
                   createdAt: rs.created_at
                 });
+              } else if (localById.name !== rs.name) {
+                await db.subjects.update(rs.id, { name: rs.name });
               }
             }
           }

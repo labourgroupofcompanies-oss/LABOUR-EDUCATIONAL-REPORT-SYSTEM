@@ -26,6 +26,9 @@ import { resurrectionGuard } from './resurrectionGuard';
 import {
   normalizeTerm,
   normalizeAcademicYear,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
+  normalizeCaScores,
   termsMatch,
   yearsMatch,
   shouldCloudOverwriteLocal
@@ -239,15 +242,17 @@ async function runAdminSync(user) {
           continue;
         }
 
+        // Only remap by name when localByName was an offline-only temporary ID (NOT another valid remote class ID!)
         const localByName = localClasses.find(
-          c => c.name.toLowerCase().trim() === rc.name.toLowerCase().trim()
+          c => !remoteIds.has(c.id) && c.name && c.name.toLowerCase().trim() === rc.name.toLowerCase().trim()
         );
 
         if (localByName && localByName.id !== rc.id) {
-          // ID mismatch — reconcile duplicate by migrating references
+          // Offline local ID mismatch — reconcile temporary local ID to remote ID
           const oldId = localByName.id;
           const newId = rc.id;
-          console.log(`[SyncDown] Reconciling class "${rc.name}" (${oldId} → ${newId})`);
+          localByName.id = newId;
+          console.log(`[SyncDown] Reconciling offline class "${rc.name}" (${oldId} → ${newId})`);
 
           const relLearners = await db.learners
             .where('currentClassId').equals(oldId)
@@ -273,12 +278,6 @@ async function runAdminSync(user) {
             name: rc.name, teachingMode: rc.teaching_mode, createdAt: rc.created_at
           });
 
-        } else if (localByName) {
-          // Same ID — only write if something changed
-          if (hasChanged(localByName, { name: rc.name, teachingMode: rc.teaching_mode }, ['name', 'teachingMode'])) {
-            await db.classes.update(rc.id, { name: rc.name, teachingMode: rc.teaching_mode });
-          }
-
         } else {
           const localById = await db.classes.get(rc.id);
           if (!localById) {
@@ -286,6 +285,8 @@ async function runAdminSync(user) {
               id: rc.id, schoolId: rc.school_id,
               name: rc.name, teachingMode: rc.teaching_mode, createdAt: rc.created_at
             });
+          } else if (hasChanged(localById, { name: rc.name, teachingMode: rc.teaching_mode }, ['name', 'teachingMode'])) {
+            await db.classes.update(rc.id, { name: rc.name, teachingMode: rc.teaching_mode });
           }
         }
       }
@@ -325,13 +326,15 @@ async function runAdminSync(user) {
           continue;
         }
 
+        // Only remap by name when localByName was an offline-only temporary ID (NOT another valid remote subject ID!)
         const localByName = localSubjects.find(
-          s => s.name.toLowerCase().trim() === rs.name.toLowerCase().trim()
+          s => !remoteIds.has(s.id) && s.name && s.name.toLowerCase().trim() === rs.name.toLowerCase().trim()
         );
 
         if (localByName && localByName.id !== rs.id) {
           const oldId = localByName.id; const newId = rs.id;
-          console.log(`[SyncDown] Reconciling subject "${rs.name}" (${oldId} → ${newId})`);
+          localByName.id = newId;
+          console.log(`[SyncDown] Reconciling offline subject "${rs.name}" (${oldId} → ${newId})`);
 
           const relScores = await db.scores.where('subjectId').equals(oldId).toArray();
           for (const s of relScores) await db.scores.update(s.id, { subjectId: newId });
@@ -342,13 +345,12 @@ async function runAdminSync(user) {
           await db.subjects.delete(oldId);
           await db.subjects.put({ id: newId, schoolId: rs.school_id, name: rs.name, createdAt: rs.created_at });
 
-        } else if (localByName) {
-          if (localByName.name !== rs.name) await db.subjects.update(rs.id, { name: rs.name });
-
         } else {
           const localById = await db.subjects.get(rs.id);
           if (!localById) {
             await db.subjects.put({ id: rs.id, schoolId: rs.school_id, name: rs.name, createdAt: rs.created_at });
+          } else if (localById.name !== rs.name) {
+            await db.subjects.update(rs.id, { name: rs.name });
           }
         }
       }
@@ -549,11 +551,11 @@ async function runAdminSync(user) {
     );
 
     if (!error && rawRemoteLearners) {
-      // 1. Deduplicate remote learners from Supabase (preventing cloud duplicate rows from oscillating local records)
+      // 1. Group duplicate remote learners safely WITHOUT deleting cloud rows (report_scores has ON DELETE CASCADE on learner_id!).
+      //    Instead, preserve all secondary remote UUIDs in `aliasSupabaseIds` so scores recorded under any duplicate UUID still match.
       const remoteLearners = [];
       const remoteRegMap = new Map();
       const remoteNameClassMap = new Map();
-      const duplicateRemoteIdsToDelete = [];
 
       for (const rl of rawRemoteLearners) {
         if (!rl || !rl.id) continue;
@@ -561,24 +563,20 @@ async function runAdminSync(user) {
         const nameClassKey = `${(rl.full_name || '').trim().toLowerCase()}_${rl.class_id || ''}`;
 
         if (regKey && remoteRegMap.has(regKey)) {
-          // Already have a primary record for this reg_number
-          duplicateRemoteIdsToDelete.push(rl.id);
+          const primary = remoteRegMap.get(regKey);
+          primary._aliasIds = Array.from(new Set([...(primary._aliasIds || []), rl.id]));
           continue;
         }
         if (!regKey && nameClassKey && remoteNameClassMap.has(nameClassKey)) {
-          duplicateRemoteIdsToDelete.push(rl.id);
+          const primary = remoteNameClassMap.get(nameClassKey);
+          primary._aliasIds = Array.from(new Set([...(primary._aliasIds || []), rl.id]));
           continue;
         }
 
+        rl._aliasIds = [rl.id];
         if (regKey) remoteRegMap.set(regKey, rl);
         if (nameClassKey) remoteNameClassMap.set(nameClassKey, rl);
         remoteLearners.push(rl);
-      }
-
-      // Asynchronously clean up ghost duplicate rows from Supabase if any exist
-      if (duplicateRemoteIdsToDelete.length > 0) {
-        console.warn(`[SyncDown] Found ${duplicateRemoteIdsToDelete.length} duplicate learner rows on Supabase. Purging duplicates...`);
-        supabase.from('report_learners').delete().in('id', duplicateRemoteIdsToDelete).catch(() => null);
       }
 
       // Fetch all local learners for this school (type-safe check on string/number schoolId)
@@ -776,6 +774,7 @@ async function runAdminSync(user) {
           photoUrl: rl.photo_url || null,
           synced: true,
           supabaseId: rl.id,
+          aliasSupabaseIds: Array.from(new Set([rl.id, ...(rl._aliasIds || []), ...(local?.aliasSupabaseIds || [])].filter(Boolean))),
           updatedAt: rl.updated_at || new Date().toISOString(),
           createdAt: rl.created_at || new Date().toISOString()
         };
@@ -818,7 +817,7 @@ async function runAdminSync(user) {
             const fieldsChanged = hasChanged(local, remoteFields, [
               'regNumber', 'fullName', 'gender', 'ghanaianLanguage', 'currentClassId', 
               'status', 'guardianName', 'guardianRelation', 'guardianContact1', 'guardianContact2',
-              'guardianProfession', 'guardianLocation', 'photoUrl', 'supabaseId', 'synced', 'excludeFromPdf'
+              'guardianProfession', 'guardianLocation', 'photoUrl', 'supabaseId', 'aliasSupabaseIds', 'synced', 'excludeFromPdf'
             ]);
             const photoUrlChanged = navigator.onLine && rl.photo_url && rl.photo_url !== local.photoUrl;
 
@@ -841,27 +840,17 @@ async function runAdminSync(user) {
     }
   } catch (err) { console.error('[SyncDown] Learners sync failed:', err); }
 
-  // ── 6. Scores (Paginated Pull + Dirty Guard + Safe Year Pruning) ─────────────
+  // ── 6. Scores (Full School Paginated Pull + Dirty Guard + Period Fallback Normalization) ──
   try {
     const school = await db.schools.get(schoolId);
-    const currentYear = normalizeAcademicYear(school?.currentAcademicYear);
-    const allowedYears = [];
+    const fallbackYear = normalizeAcademicYear(school?.currentAcademicYear) || '2025/2026';
+    const fallbackTerm = normalizeTerm(school?.currentTerm) || 'Term 1';
 
-    if (currentYear) {
-      allowedYears.push(currentYear);
-      const parts = currentYear.split('/');
-      if (parts.length === 2 && !Number.isNaN(parseInt(parts[0], 10)) && !Number.isNaN(parseInt(parts[1], 10))) {
-        allowedYears.push(`${parseInt(parts[0], 10) - 1}/${parseInt(parts[1], 10) - 1}`);
-      }
-    }
-
-    const { data: cloudScores, error } = await fetchAllPaginated(() => {
-      let q = supabase.from('report_scores').select('*').eq('school_id', schoolId);
-      if (allowedYears.length > 0) {
-        q = q.in('academic_year', allowedYears);
-      }
-      return q;
-    });
+    // Do NOT restrict by PostgREST `.in('academic_year', ...)` because legacy/unnormalized rows
+    // (e.g. null academic_year, spaces "2025 / 2026", hyphens "2025-2026") would be dropped before JS normalization.
+    const { data: cloudScores, error } = await fetchAllPaginated(() =>
+      supabase.from('report_scores').select('*').eq('school_id', schoolId)
+    );
 
     if (cloudScores && !error) {
       // Preload local learners & pending score outbox payloads once to avoid O(N^2) IndexedDB scans
@@ -875,20 +864,27 @@ async function runAdminSync(user) {
         if (l.supabaseId && l.id !== undefined) {
           localIdByUuid.set(String(l.supabaseId), String(l.id));
         }
+        if (Array.isArray(l.aliasSupabaseIds) && l.id !== undefined) {
+          for (const aid of l.aliasSupabaseIds) {
+            localIdByUuid.set(String(aid), String(l.id));
+          }
+        }
       }
       const outboxPayloadsBlob = pendingScoreOutbox.map(o => o.payload || '').join(' ');
 
       for (const cs of cloudScores) {
         if (!cs?.learner_id || !cs?.subject_id) continue;
         const altLocalId = localIdByUuid.get(String(cs.learner_id));
+        const cleanTerm = resolveScoreTerm(cs.term, fallbackTerm);
+        const cleanYear = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
 
         const matchingLocals = await db.scores
           .where('schoolId').equals(String(schoolId))
           .filter(s =>
             (String(s.learnerId) === String(cs.learner_id) || (altLocalId && String(s.learnerId) === altLocalId)) &&
             Number(s.subjectId) === Number(cs.subject_id) &&
-            termsMatch(s.term, cs.term) &&
-            yearsMatch(s.academicYear, cs.academic_year)
+            termsMatch(resolveScoreTerm(s.term, fallbackTerm), cleanTerm) &&
+            yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), cleanYear)
           )
           .toArray();
 
@@ -904,7 +900,7 @@ async function runAdminSync(user) {
           learnerId: cs.learner_id,
           classId: cs.class_id,
           subjectId: cs.subject_id,
-          caScores: cs.ca_scores || [],
+          caScores: normalizeCaScores(cs.ca_scores),
           examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
           classScore: cs.class_score ?? 0,
           totalScore: cs.total_score ?? 0,
@@ -912,9 +908,9 @@ async function runAdminSync(user) {
           remark: cs.remark || '',
           isSubmitted: cs.is_submitted || false,
           termId: null,
-          term: normalizeTerm(cs.term),
-          academicYear: normalizeAcademicYear(cs.academic_year),
-          schoolId: cs.school_id,
+          term: cleanTerm,
+          academicYear: cleanYear,
+          schoolId: cs.school_id || schoolId,
           updatedAt: cs.updated_at,
           synced: true
         };
@@ -927,14 +923,6 @@ async function runAdminSync(user) {
             await db.scores.bulkDelete(matchingLocals.slice(1).map(m => m.id));
           }
         }
-      }
-
-      // Prune local scores older than allowed years (never prune unsynced scores)
-      if (currentYear && allowedYears.length > 0) {
-        await db.scores
-          .where('schoolId').equals(schoolId)
-          .filter(s => s.synced !== false && s.academicYear && !allowedYears.some(ay => yearsMatch(s.academicYear, ay)))
-          .delete();
       }
     }
   } catch (err) { console.error('[SyncDown] Scores sync failed:', err); }

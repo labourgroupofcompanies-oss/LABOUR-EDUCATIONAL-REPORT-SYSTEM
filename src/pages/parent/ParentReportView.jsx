@@ -13,6 +13,12 @@ import LogoPreloader from '../../components/common/LogoPreloader';
 import {
   normalizeTerm,
   normalizeAcademicYear,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
+  getSiblingClassIds,
+  getSiblingSubjectIds,
+  buildSubjectCanonicalMap,
+  scoreRecordHasMarks,
   termsMatch,
   yearsMatch,
   scoreMatchesLearner,
@@ -94,12 +100,14 @@ const ParentReportView = () => {
 
       const resolvedLearnerId = learner.supabaseId || String(learner.id);
 
-      // Include both numeric and string versions of the local ID, and the Supabase UUID string to ensure proper matching
+      // Include both numeric and string versions of the local ID, alias UUIDs, regNumber, and the Supabase UUID string to ensure proper matching
       const siblingKeys = Array.from(new Set([
         resolvedLearnerId,
         learner.id, // Number type key
         String(learner.id), // String type key
         learner.supabaseId ? String(learner.supabaseId) : null,
+        ...(Array.isArray(learner.aliasSupabaseIds) ? learner.aliasSupabaseIds.map(String) : []),
+        learner.regNumber ? String(learner.regNumber).trim() : null,
         learner.learnerId ? String(learner.learnerId) : null,
         learner.learnerId ? Number(learner.learnerId) : null
       ].filter(Boolean)));
@@ -298,48 +306,68 @@ const ParentReportView = () => {
     return classes.find(c => c.id === classId);
   }, [activeLearner, classes, activeSummary]);
 
-  // Collect deduplicated learner scores for selected term & year (resilient across promotions / classId drift)
+  // Collect deduplicated learner scores for selected term & year (resilient across promotions / classId drift / duplicate subject IDs)
   const learnerTermScores = useMemo(() => {
     if (!activeLearner || !allScores || !selectedTerm || !selectedYear) return [];
     const targetClassId = activeSummary ? Number(activeSummary.classId) : Number(activeLearner.currentClassId);
+    const siblingClassIds = getSiblingClassIds(classes || [], targetClassId);
+    const canonicalSubjectMap = buildSubjectCanonicalMap(subjects || []);
+    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
+    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
     const bySubject = new Map();
 
     for (const s of allScores) {
       if (!scoreMatchesLearner(s, activeLearner)) continue;
-      if (!termsMatch(s.term, selectedTerm) || !yearsMatch(s.academicYear, selectedYear)) continue;
-      const subIdNum = Number(s.subjectId ?? s.subject_id);
-      if (Number.isNaN(subIdNum)) continue;
+      if (!termsMatch(resolveScoreTerm(s.term, fallbackTerm), selectedTerm) ||
+          !yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), selectedYear)) continue;
+      const rawSub = s.subjectId ?? s.subject_id;
+      if (rawSub === undefined || rawSub === null || rawSub === '') continue;
+      const rawSubStr = !Number.isNaN(Number(rawSub)) ? String(Number(rawSub)) : String(rawSub);
+      const subjKey = canonicalSubjectMap.get(String(rawSub)) || canonicalSubjectMap.get(rawSubStr) || rawSubStr;
 
-      const prev = bySubject.get(subIdNum);
+      const prev = bySubject.get(subjKey);
       if (!prev) {
-        bySubject.set(subIdNum, s);
+        bySubject.set(subjKey, s);
       } else {
-        const sMatchesClass = Number(s.classId) === targetClassId;
-        const prevMatchesClass = Number(prev.classId) === targetClassId;
+        const sMarks = scoreRecordHasMarks(s);
+        const prevMarks = scoreRecordHasMarks(prev);
+        if (sMarks && !prevMarks) {
+          bySubject.set(subjKey, s);
+          continue;
+        }
+        if (!sMarks && prevMarks) continue;
+        const sMatchesClass = s.classId !== undefined && s.classId !== null && siblingClassIds.has(String(s.classId));
+        const prevMatchesClass = prev.classId !== undefined && prev.classId !== null && siblingClassIds.has(String(prev.classId));
         if (sMatchesClass && !prevMatchesClass) {
-          bySubject.set(subIdNum, s);
+          bySubject.set(subjKey, s);
         } else if (sMatchesClass === prevMatchesClass && toEpochMs(s.updatedAt) > toEpochMs(prev.updatedAt)) {
-          bySubject.set(subIdNum, s);
+          bySubject.set(subjKey, s);
         }
       }
     }
     return Array.from(bySubject.values());
-  }, [activeLearner, allScores, selectedTerm, selectedYear, activeSummary]);
+  }, [activeLearner, allScores, selectedTerm, selectedYear, activeSummary, classes, subjects, schoolInfo?.currentTerm, schoolInfo?.currentAcademicYear]);
 
   const classSubjectList = useMemo(() => {
-    if (!activeLearner || !subjects) return [];
+    if (!activeLearner) return [];
     const classId = activeSummary ? Number(activeSummary.classId) : activeLearner.currentClassId;
-    return resolveEffectiveSubjectList(classSubjects || [], subjects, classId, learnerTermScores);
-  }, [activeLearner, classSubjects, subjects, activeSummary, learnerTermScores]);
+    return resolveEffectiveSubjectList(classSubjects || [], subjects || [], classId, learnerTermScores, classes || []);
+  }, [activeLearner, classSubjects, subjects, classes, activeSummary, learnerTermScores]);
 
   // Filter learner scores for term/year
   const learnerGrades = useMemo(() => {
     if (!activeLearner || !classSubjectList.length || !selectedTerm || !selectedYear) return [];
-    const filteredSubjects = filterSubjectsForLearner(classSubjectList, activeLearner);
+    const scoredSubIds = new Set(learnerTermScores.map(s => String(s.subjectId ?? s.subject_id ?? '')).filter(Boolean));
+    const filteredSubjects = filterSubjectsForLearner(classSubjectList, activeLearner, scoredSubIds);
     const gradingHelpers = { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade };
 
     return filteredSubjects.map(subj => {
-      const rec = learnerTermScores.find(s => Number(s.subjectId ?? s.subject_id) === Number(subj.id));
+      const subjIdSet = new Set([
+        String(subj.id),
+        ...(Array.isArray(subj.aliasIds) ? subj.aliasIds.map(String) : []),
+        ...Array.from(getSiblingSubjectIds(subjects || [], subj.id))
+      ]);
+      const rec = learnerTermScores.find(s => subjIdSet.has(String(s.subjectId ?? s.subject_id ?? '')));
       const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, schoolSettings, gradingScale, gradingHelpers);
 
       return {
@@ -351,7 +379,7 @@ const ParentReportView = () => {
         remark: total !== null ? remark : '—'
       };
     });
-  }, [activeLearner, classSubjectList, learnerTermScores, selectedTerm, selectedYear, gradingScale, schoolSettings]);
+  }, [activeLearner, classSubjectList, subjects, learnerTermScores, selectedTerm, selectedYear, gradingScale, schoolSettings]);
 
   const stats = useMemo(() => {
     const scoredGrades = (learnerGrades || []).filter(g => g.total !== null && g.total !== undefined && !Number.isNaN(Number(g.total)));

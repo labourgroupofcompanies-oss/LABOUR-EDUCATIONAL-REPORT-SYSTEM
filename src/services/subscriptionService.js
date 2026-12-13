@@ -17,6 +17,59 @@ export function getEffectiveResetTimestamp(schoolId = null) {
   }
 }
 
+const PAID_OR_EXEMPT_BILL_STATUSES = new Set([
+  'PAID',
+  'FIRST_TERM_FREE',
+  'EXEMPT',
+  'REFERRAL_FREE_TERM',
+]);
+
+const UNPAID_LOCK_BILL_STATUSES = new Set([
+  'AWAITING_APPROVAL',
+  'INSUFFICIENT_FUNDS',
+  'PENDING',
+  'EXPIRED',
+  'SUSPENDED',
+  'UNPAID',
+]);
+
+function normalizePeriodParam(val) {
+  if (val === undefined || val === null) return null;
+  const trimmed = String(val).trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function getCachedSubscriptionLockState(schoolId) {
+  if (!schoolId) return null;
+  try {
+    const raw = localStorage.getItem(`school_sub_lock_${schoolId}`);
+    return raw ? JSON.parse(raw) : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function setCachedSubscriptionLockState(schoolId, statusPayload) {
+  if (!schoolId || !statusPayload) return;
+  try {
+    localStorage.setItem(`school_sub_lock_${schoolId}`, JSON.stringify({
+      is_unlocked: Boolean(statusPayload.is_unlocked),
+      reports_locked: Boolean(statusPayload.reports_locked),
+      report_cards_locked: Boolean(statusPayload.report_cards_locked),
+      billing_status: statusPayload.billing_status || 'NO_BILL',
+      lock_reason: statusPayload.lock_reason || null,
+      bill_id: statusPayload.bill_id || null,
+      required_amount: Number(statusPayload.required_amount || 0),
+      amount_due: Number(statusPayload.amount_due || 0),
+      outstanding_amount: Number(statusPayload.outstanding_amount || 0),
+      wallet_balance: Number(statusPayload.wallet_balance || 0),
+      academic_year: statusPayload.academic_year || null,
+      term: statusPayload.term || null,
+      cached_at: new Date().toISOString(),
+    }));
+  } catch (_) {}
+}
+
 /**
  * Enterprise Service Layer for School Wallet, Subscription & Term Billing System
  */
@@ -93,19 +146,21 @@ const subscriptionService = {
    */
   async getSchoolSubscriptionStatus(schoolId, academicYear = null, term = null) {
     if (!schoolId) return null;
+    const cleanYear = normalizePeriodParam(academicYear);
+    const cleanTerm = normalizePeriodParam(term);
     try {
       // Local learner count from Dexie IndexedDB (fast, offline-capable)
       const activeLearnerCnt = await learnerRepository.getActiveLearnerCount(schoolId).catch(() => 0);
 
       const { data, error } = await supabase.rpc('get_school_subscription_status', {
         p_school_id:     schoolId,
-        p_academic_year: academicYear,
-        p_term:          term,
+        p_academic_year: cleanYear,
+        p_term:          cleanTerm,
       });
 
       if (error || !data) {
         console.warn('[subscriptionService] RPC get_school_subscription_status notice:', error);
-        return this.getFallbackSubscriptionStatus(schoolId, academicYear, term);
+        return this.getFallbackSubscriptionStatus(schoolId, cleanYear, cleanTerm);
       }
 
       // Reconcile learner count: prefer local if newer
@@ -113,32 +168,105 @@ const subscriptionService = {
       const effectiveLearnerCount = activeLearnerCnt > 0 ? activeLearnerCnt : serverLearnerCount;
 
       let walletBal = Number(data.wallet_balance ?? 0);
-      const isUnlocked = Boolean(data.is_unlocked);
+      let isUnlocked = Boolean(data.is_unlocked);
+      let reportsLocked = Boolean(data.reports_locked ?? data.report_cards_locked);
+      let billingStatus = String(data.billing_status || 'UNKNOWN').toUpperCase();
+      let lockReason = data.lock_reason || null;
+      let billId = data.bill_id || null;
+      let resolvedYear = data.academic_year || cleanYear;
+      let resolvedTerm = data.term || cleanTerm;
+      let billAmountDue = data.amount_due ?? null;
       const isFirstTermFree = Boolean(data.is_first_term_free);
 
       // Dynamically resolve authoritative rate (override vs category pricing)
       const effectiveRate = await this.getEffectiveRateForSchool(schoolId);
       const finalRate = effectiveRate;
-      const finalAmountDue = (isUnlocked || isFirstTermFree)
-        ? Number(data.amount_due ?? 0)
-        : (effectiveLearnerCount * finalRate);
 
       // Check if school has a local or platform-wide reset timestamp
       const resetAt = getEffectiveResetTimestamp(schoolId);
 
-      // Always fetch authoritative wallet_balance directly from report_schools in Supabase
+      // Fetch authoritative school row, active billing cycles/bills, and wallet balance directly when online
+      let schoolDb = null;
       if (navigator.onLine) {
         try {
-          const { data: schoolDb } = await supabase
-            .from('report_schools')
-            .select('wallet_balance, is_first_term_free')
-            .eq('id', schoolId)
-            .maybeSingle();
+          const [schoolRes, activeCyclesRes, schoolBillsRes] = await Promise.all([
+            supabase
+              .from('report_schools')
+              .select('wallet_balance, is_first_term_free, first_term_free_terminated, subscription_exempt_until, subscription_status')
+              .eq('id', schoolId)
+              .maybeSingle(),
+            supabase
+              .from('billing_cycles')
+              .select('id, academic_year, term, status, billing_deadline')
+              .ilike('status', 'active'),
+            supabase
+              .from('school_term_bills')
+              .select('id, billing_cycle_id, academic_year, term, status, approval_status, amount_due, outstanding_amount, active_learner_count, rate_per_learner')
+              .eq('school_id', schoolId)
+              .order('created_at', { ascending: false }),
+          ]);
+
+          schoolDb = schoolRes?.data || null;
           if (schoolDb && schoolDb.wallet_balance !== undefined && schoolDb.wallet_balance !== null) {
             walletBal = resetAt ? 0 : Number(schoolDb.wallet_balance);
           }
 
+          const isExempt = Boolean(
+            schoolDb?.subscription_exempt_until &&
+            new Date(schoolDb.subscription_exempt_until) >= new Date()
+          ) || billingStatus === 'EXEMPT';
 
+          const isSuspendedOrExpired = ['suspended', 'expired'].includes(
+            String(schoolDb?.subscription_status || '').toLowerCase()
+          );
+
+          const activeCycleIds = new Set((activeCyclesRes?.data || []).map(c => c.id));
+          const allBills = schoolBillsRes?.data || [];
+
+          // Find matching unpaid bill for requested term OR any active billing cycle
+          const matchingUnpaidBill = allBills.find(b => {
+            const st = String(b.status || 'AWAITING_APPROVAL').toUpperCase();
+            if (PAID_OR_EXEMPT_BILL_STATUSES.has(st)) return false;
+            const matchesPeriod = resolvedYear && resolvedTerm &&
+              String(b.academic_year || '').trim().toLowerCase() === String(resolvedYear).trim().toLowerCase() &&
+              String(b.term || '').trim().toLowerCase() === String(resolvedTerm).trim().toLowerCase();
+            const inActiveCycle = activeCycleIds.has(b.billing_cycle_id);
+            return matchesPeriod || inActiveCycle;
+          });
+
+          const isReferralFree = billingStatus === 'REFERRAL_FREE_TERM' || Boolean(data.is_referral_free_term);
+          const isFreeFirstTermActive = billingStatus === 'FIRST_TERM_FREE' && !Boolean(schoolDb?.first_term_free_terminated);
+
+          if (isExempt) {
+            isUnlocked = true;
+            reportsLocked = false;
+            billingStatus = 'EXEMPT';
+            lockReason = null;
+          } else if (isSuspendedOrExpired) {
+            isUnlocked = false;
+            reportsLocked = true;
+            billingStatus = String(schoolDb.subscription_status).toUpperCase();
+            lockReason = `School subscription is currently ${schoolDb.subscription_status}. Please settle your term subscription or contact support to unlock report cards.`;
+          } else if (matchingUnpaidBill) {
+            // Immediate lockdown whenever an active term bill is unpaid (ignore future billing_deadline grace delay)
+            isUnlocked = false;
+            reportsLocked = true;
+            billingStatus = String(matchingUnpaidBill.status || 'AWAITING_APPROVAL').toUpperCase();
+            billId = matchingUnpaidBill.id;
+            resolvedYear = matchingUnpaidBill.academic_year || resolvedYear;
+            resolvedTerm = matchingUnpaidBill.term || resolvedTerm;
+            if (matchingUnpaidBill.amount_due !== undefined && matchingUnpaidBill.amount_due !== null) {
+              billAmountDue = Number(matchingUnpaidBill.amount_due);
+            }
+            lockReason = `Term Subscription Payment Request for ${resolvedTerm || 'current term'} (${resolvedYear || ''}) is active and unpaid. Please approve payment or top up your school wallet to unlock report cards.`;
+          } else if (isReferralFree || isFreeFirstTermActive) {
+            isUnlocked = true;
+            reportsLocked = false;
+          } else if (UNPAID_LOCK_BILL_STATUSES.has(billingStatus)) {
+            isUnlocked = false;
+            reportsLocked = true;
+            lockReason = lockReason || `Term subscription (${billingStatus}) is unpaid. Please settle your term bill to unlock report cards.`;
+          }
 
           // Authoritative Reconciled Balance from Sum(Credits) - Sum(Debits)
           const { data: rawSchoolTxs } = await supabase
@@ -205,6 +333,10 @@ const subscriptionService = {
         }
       }
 
+      const finalAmountDue = (isUnlocked || isFirstTermFree)
+        ? Number(billAmountDue ?? data.amount_due ?? 0)
+        : Math.max(Number(billAmountDue ?? 0), effectiveLearnerCount * finalRate);
+
       // Keep local Dexie cache synchronized for instant reactivity across all views
       try {
         const localSchool = await db.schools.get(schoolId).catch(() => null);
@@ -212,22 +344,37 @@ const subscriptionService = {
           await db.schools.update(schoolId, {
             wallet_balance: walletBal,
             walletBalance: walletBal,
-            is_first_term_free: Boolean(data.is_first_term_free)
+            is_first_term_free: Boolean(data.is_first_term_free),
+            ...(schoolDb ? {
+              first_term_free_terminated: Boolean(schoolDb.first_term_free_terminated),
+              subscription_exempt_until: schoolDb.subscription_exempt_until || null,
+              subscription_status: schoolDb.subscription_status || localSchool.subscription_status,
+            } : {})
           });
         }
       } catch (_) {}
 
       // Referral credit balance and reward status
       const refCredits = await this.getSchoolReferralCreditInfo(schoolId).catch(() => null);
-      const isReferralFreeTerm = data.billing_status === 'REFERRAL_FREE_TERM' || Boolean(data.is_referral_free_term);
+      const isReferralFreeTerm = billingStatus === 'REFERRAL_FREE_TERM' || Boolean(data.is_referral_free_term);
+      const effectiveUnlocked = isUnlocked || isReferralFreeTerm;
+      const effectiveReportsLocked = isReferralFreeTerm ? false : (reportsLocked || !effectiveUnlocked);
 
-      return {
+      const resolvedStatus = {
         ...data,
-        // Authoritative entitlement decisions — do NOT override from client-side logic
-        is_unlocked:               isUnlocked || isReferralFreeTerm,
-        reports_locked:            isReferralFreeTerm ? false : Boolean(data.reports_locked ?? data.report_cards_locked),
-        report_cards_locked:       isReferralFreeTerm ? false : Boolean(data.report_cards_locked ?? data.reports_locked),
-        billing_status:            isReferralFreeTerm ? 'REFERRAL_FREE_TERM' : (data.billing_status || 'UNKNOWN'),
+        // Authoritative entitlement decisions (with immediate lockdown enforcement)
+        is_unlocked:               effectiveUnlocked,
+        reports_locked:            effectiveReportsLocked,
+        report_cards_locked:       effectiveReportsLocked,
+        can_generate_reports:      !effectiveReportsLocked,
+        can_download_reports:      !effectiveReportsLocked,
+        can_print_reports:         !effectiveReportsLocked,
+        can_export_reports:        !effectiveReportsLocked,
+        billing_status:            isReferralFreeTerm ? 'REFERRAL_FREE_TERM' : billingStatus,
+        lock_reason:               effectiveReportsLocked ? lockReason : null,
+        bill_id:                   billId,
+        academic_year:             resolvedYear,
+        term:                      resolvedTerm,
         // Enriched / reconciled fields
         wallet_balance:            walletBal,
         wallet_available:          walletBal - Number(data.wallet_reserved || 0),
@@ -236,7 +383,7 @@ const subscriptionService = {
         rate_per_learner:          finalRate,
         required_amount:           isReferralFreeTerm ? 0 : finalAmountDue,
         amount_due:                isReferralFreeTerm ? 0 : finalAmountDue,
-        outstanding_amount:        (isUnlocked || isReferralFreeTerm) ? 0 : Math.max(0, finalAmountDue - walletBal),
+        outstanding_amount:        effectiveUnlocked ? 0 : Math.max(0, finalAmountDue - walletBal),
         // Free-term metadata
         is_first_term_free:        isFirstTermFree,
         is_first_term_free_active: isFirstTermFree,
@@ -248,9 +395,12 @@ const subscriptionService = {
         referral_credits:          data.referral_credits || refCredits,
         is_referral_free_term:     isReferralFreeTerm,
       };
+
+      setCachedSubscriptionLockState(schoolId, resolvedStatus);
+      return resolvedStatus;
     } catch (err) {
       console.error('[subscriptionService] getSchoolSubscriptionStatus exception:', err);
-      return this.getFallbackSubscriptionStatus(schoolId, academicYear, term);
+      return this.getFallbackSubscriptionStatus(schoolId, cleanYear, cleanTerm);
     }
   },
 
@@ -410,9 +560,55 @@ const subscriptionService = {
       const isPaidBill = termBill && (termBill.status === 'PAID' || termBill.approval_status === 'APPROVED');
       const reqAmount  = isPaidBill ? Number(termBill.amount_due) : (learnerCnt * rate);
 
-      // ── Admin exemption ───────────────────────────────────────────────────
-      const isExempt = school?.subscription_exempt_until &&
-                       new Date(school.subscription_exempt_until) >= new Date();
+      // ── Admin exemption & manual suspension ───────────────────────────────
+      const isExempt = Boolean(
+        school?.subscription_exempt_until &&
+        new Date(school.subscription_exempt_until) >= new Date()
+      );
+      const isSuspendedOrExpired = ['suspended', 'expired'].includes(
+        String(school?.subscription_status || '').toLowerCase()
+      );
+
+      // If offline and no remote termBill could be fetched, honour the last known lock state
+      if (!termBill && !navigator.onLine) {
+        const cachedLock = getCachedSubscriptionLockState(schoolId);
+        if (cachedLock && cachedLock.reports_locked && !isExempt) {
+          return {
+            ...cachedLock,
+            can_view_data: true,
+            can_enter_results: true,
+            can_edit_results: true,
+            can_generate_reports: false,
+            can_download_reports: false,
+            can_print_reports: false,
+            can_export_reports: false,
+            learner_count: learnerCnt,
+            active_learner_count: learnerCnt,
+            rate_per_learner: rate,
+            is_exempt: false,
+          };
+        }
+      }
+
+      // If requested term had no bill, also check any unpaid bill in an active billing cycle
+      if (!termBill && navigator.onLine) {
+        try {
+          const [{ data: activeCycles }, { data: allBills }] = await Promise.all([
+            supabase.from('billing_cycles').select('id').ilike('status', 'active'),
+            supabase.from('school_term_bills').select('id, status, approval_status, amount_due, active_learner_count, rate_per_learner, billing_cycle_id, academic_year, term').eq('school_id', schoolId).order('created_at', { ascending: false })
+          ]);
+          const activeIds = new Set((activeCycles || []).map(c => c.id));
+          const unpaidActive = (allBills || []).find(b =>
+            activeIds.has(b.billing_cycle_id) &&
+            !PAID_OR_EXEMPT_BILL_STATUSES.has(String(b.status || 'AWAITING_APPROVAL').toUpperCase())
+          );
+          if (unpaidActive) {
+            termBill = unpaidActive;
+            resolvedYear = unpaidActive.academic_year || resolvedYear;
+            resolvedTerm = unpaidActive.term || resolvedTerm;
+          }
+        } catch (_) {}
+      }
 
       // ── Free-term evaluation — STRICT onboarding term match ───────────────
       const isFirstTermFreeFlag  = school?.is_first_term_free ?? true;
@@ -446,24 +642,28 @@ const subscriptionService = {
       // Check referral credits
       const refCredits = await this.getSchoolReferralCreditInfo(schoolId).catch(() => null);
 
-      if (isFirstTermFreeActive) {
-        isUnlocked = true;
-        reportsLocked = false;
-        billingStatus = 'FIRST_TERM_FREE';
-      } else if (isExempt) {
+      if (isExempt) {
         isUnlocked = true;
         reportsLocked = false;
         billingStatus = 'EXEMPT';
+      } else if (isSuspendedOrExpired) {
+        isUnlocked = false;
+        reportsLocked = true;
+        billingStatus = String(school.subscription_status).toUpperCase();
+        lockReason = `School subscription is currently ${school.subscription_status}. Please settle your term subscription or contact support to restore access.`;
+      } else if (isFirstTermFreeActive) {
+        isUnlocked = true;
+        reportsLocked = false;
+        billingStatus = 'FIRST_TERM_FREE';
       } else if (termBill && termBill.status === 'REFERRAL_FREE_TERM') {
         isUnlocked = true;
         reportsLocked = false;
         billingStatus = 'REFERRAL_FREE_TERM';
       } else if (termBill) {
-        // Admin has explicitly triggered a billing cycle for this term!
-        billingStatus = termBill.status || 'AWAITING_APPROVAL';
-        const hasPaidTermBill = termBill.status === 'PAID' || termBill.status === 'FIRST_TERM_FREE' || termBill.status === 'EXEMPT' || termBill.status === 'REFERRAL_FREE_TERM';
-        const isSubscribedActive = school?.subscription_status === 'Active' || hasPaidTermBill;
-        if (isSubscribedActive || walletBal >= reqAmount) {
+        // Admin has explicitly triggered a billing cycle for this term: lock immediately until bill is paid/approved!
+        billingStatus = String(termBill.status || 'AWAITING_APPROVAL').toUpperCase();
+        const hasPaidTermBill = PAID_OR_EXEMPT_BILL_STATUSES.has(billingStatus);
+        if (hasPaidTermBill) {
           isUnlocked = true;
           reportsLocked = false;
         } else {
@@ -480,7 +680,7 @@ const subscriptionService = {
 
       const isReferralFreeTerm = billingStatus === 'REFERRAL_FREE_TERM';
 
-      return {
+      const fallbackPayload = {
         is_unlocked:               isUnlocked,
         billing_status:            billingStatus,
         reports_locked:            reportsLocked,
@@ -517,14 +717,30 @@ const subscriptionService = {
         referral_credits:          refCredits,
         is_referral_free_term:     isReferralFreeTerm,
       };
+      setCachedSubscriptionLockState(schoolId, fallbackPayload);
+      return fallbackPayload;
     } catch (err) {
       console.error('[subscriptionService] Fallback error:', err);
+      const cachedLock = getCachedSubscriptionLockState(schoolId);
+      if (cachedLock && cachedLock.reports_locked) {
+        return {
+          ...cachedLock,
+          can_view_data: true,
+          can_enter_results: true,
+          can_edit_results: true,
+          can_generate_reports: false,
+          can_download_reports: false,
+          can_print_reports: false,
+          can_export_reports: false,
+        };
+      }
       const learnerCnt = await learnerRepository.getActiveLearnerCount(schoolId).catch(() => 0);
       const fallbackRate = await this.getEffectiveRateForSchool(schoolId).catch(() => 5.00);
       return {
         is_unlocked:          true,
         billing_status:       'ACTIVE',
         reports_locked:       false,
+        report_cards_locked:  false,
         can_view_data:        true,
         can_enter_results:    true,
         can_edit_results:     true,

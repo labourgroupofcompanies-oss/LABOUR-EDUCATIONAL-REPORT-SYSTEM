@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import Layout from '../../components/layout/Layout';
 import { useAuth } from '../../store/AuthContext';
@@ -10,9 +10,16 @@ import { fetchAllPaginated } from '../../services/syncDown';
 import {
   normalizeTerm,
   normalizeAcademicYear,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
+  normalizeCaScores,
+  dedupeCatalogByName,
+  getSiblingClassIds,
+  getSiblingSubjectIds,
   termsMatch,
   yearsMatch,
-  mergeScoreRecords
+  mergeScoreRecords,
+  shouldCloudOverwriteLocal
 } from '../../utils/scoreKeyUtils';
 
 const MasterScoreViewer = () => {
@@ -35,6 +42,8 @@ const MasterScoreViewer = () => {
   const [selectedSubject, setSelectedSubject] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const periodInitializedRef = useRef(false);
+  const autoAlignedPeriodRef = useRef(false);
 
   // School profile query
   const schoolInfo = useLiveQuery(
@@ -42,57 +51,142 @@ const MasterScoreViewer = () => {
     [schoolId]
   );
 
-  // ── Load All System Data ──────────────────────────────────────────────────
+  // Align initial period defaults with schoolInfo (same default period used by Enter Scores & Report Cards)
+  useEffect(() => {
+    if (periodInitializedRef.current || !schoolInfo) return;
+    const yr = normalizeAcademicYear(schoolInfo.currentAcademicYear);
+    const tm = normalizeTerm(schoolInfo.currentTerm);
+    if (yr) setSelectedAcademicYear(yr);
+    if (tm) setSelectedTerm(tm);
+    periodInitializedRef.current = true;
+  }, [schoolInfo]);
+
+  // ── Load All System Data & Heal Local Dexie Cache ──────────────────────────
   const loadData = useCallback(async () => {
     try {
       setLoading(true);
 
-      const [localClasses, localSubjects, localLearners, localScores] = await Promise.all([
+      const [localSchool, localClasses, localSubjects, localLearners, localScores] = await Promise.all([
+        schoolId ? db.schools.get(schoolId).catch(() => null) : Promise.resolve(null),
         schoolId ? db.classes.filter(c => String(c.schoolId) === String(schoolId) || String(c.school_id || '') === String(schoolId)).toArray() : db.classes.toArray(),
         schoolId ? db.subjects.filter(s => String(s.schoolId) === String(schoolId) || String(s.school_id || '') === String(schoolId)).toArray() : db.subjects.toArray(),
         schoolId ? db.learners.filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)).toArray() : db.learners.toArray(),
         schoolId ? db.scores.filter(sc => String(sc.schoolId) === String(schoolId) || String(sc.school_id || '') === String(schoolId)).toArray() : db.scores.toArray(),
       ]);
 
-      // Deduplicate subjects by normalized lowercase name
-      const uniqueSubjMap = new Map();
-      (localSubjects || []).forEach(s => {
-        const normName = (s.name || '').trim().toLowerCase();
-        if (normName && !uniqueSubjMap.has(normName)) {
-          uniqueSubjMap.set(normName, s);
-        }
-      });
+      const fallbackTerm = normalizeTerm(localSchool?.currentTerm) || 'Term 1';
+      const fallbackYear = normalizeAcademicYear(localSchool?.currentAcademicYear) || '2025/2026';
 
-      setClasses(localClasses || []);
-      setSubjects(Array.from(uniqueSubjMap.values()));
-      setLearners(localLearners || []);
-
-      let allScores = localScores || [];
+      let mergedClassesList = localClasses || [];
+      let mergedSubjectsList = localSubjects || [];
       let mergedLearnersList = localLearners || [];
+      let allScores = (localScores || []).map(ls => ({
+        ...ls,
+        caScores: normalizeCaScores(ls.caScores ?? ls.ca_scores),
+        term: resolveScoreTerm(ls.term, fallbackTerm),
+        academicYear: resolveScoreAcademicYear(ls.academicYear ?? ls.academic_year, fallbackYear),
+      }));
+
+      setClasses(mergedClassesList);
+      setSubjects(mergedSubjectsList);
+      setLearners(mergedLearnersList);
+
       if (navigator.onLine && schoolId) {
         try {
           const [
             { data: cloudScores, error: scoreErr },
             { data: cloudLearners },
             { data: cloudClasses },
-            { data: cloudSubjects }
+            { data: cloudSubjects },
+            { data: cloudClassSubjects }
           ] = await Promise.all([
             fetchAllPaginated(() => supabase.from('report_scores').select('*').eq('school_id', schoolId)),
             fetchAllPaginated(() => supabase.from('report_learners').select('*').eq('school_id', schoolId)),
             supabase.from('report_classes').select('*').eq('school_id', schoolId),
             supabase.from('report_subjects').select('*').eq('school_id', schoolId),
+            supabase.from('report_class_subjects').select('*').eq('school_id', schoolId),
           ]);
 
-          // 1. Merge cloud learners with local learners
+          // 1. Merge & persist cloud classes into Dexie without deleting valid remote sibling IDs
+          if (cloudClasses && cloudClasses.length > 0) {
+            const cMap = new Map();
+            (localClasses || []).forEach(c => {
+              cMap.set(String(c.id), c);
+              if (c.supabaseId) cMap.set(String(c.supabaseId), c);
+            });
+            for (const cc of cloudClasses) {
+              const entry = {
+                id: cc.id,
+                supabaseId: cc.id,
+                schoolId: cc.school_id || schoolId,
+                name: cc.name,
+                teachingMode: cc.teaching_mode,
+                category: cc.category,
+                createdAt: cc.created_at
+              };
+              if (!cMap.has(String(cc.id))) {
+                cMap.set(String(cc.id), entry);
+                await db.classes.put(entry).catch(() => null);
+              }
+            }
+            mergedClassesList = Array.from(new Set(cMap.values()));
+            setClasses(mergedClassesList);
+          }
+
+          // 2. Merge & persist cloud subjects into Dexie without deleting valid remote sibling IDs
+          if (cloudSubjects && cloudSubjects.length > 0) {
+            const sMap = new Map();
+            (localSubjects || []).forEach(s => {
+              sMap.set(String(s.id), s);
+              if (s.supabaseId) sMap.set(String(s.supabaseId), s);
+            });
+            for (const cs of cloudSubjects) {
+              const entry = {
+                id: cs.id,
+                supabaseId: cs.id,
+                schoolId: cs.school_id || schoolId,
+                name: cs.name,
+                createdAt: cs.created_at
+              };
+              if (!sMap.has(String(cs.id))) {
+                sMap.set(String(cs.id), entry);
+                await db.subjects.put(entry).catch(() => null);
+              }
+            }
+            mergedSubjectsList = Array.from(new Set(sMap.values()));
+            setSubjects(mergedSubjectsList);
+          }
+
+          // 2b. Heal missing classSubjects mappings in Dexie
+          if (cloudClassSubjects && cloudClassSubjects.length > 0) {
+            const existingCs = await db.classSubjects.where('schoolId').equals(schoolId).toArray().catch(() => []);
+            const csKeys = new Set(existingCs.map(item => `${Number(item.classId)}_${Number(item.subjectId)}`));
+            for (const rcs of cloudClassSubjects) {
+              const k = `${Number(rcs.class_id)}_${Number(rcs.subject_id)}`;
+              if (!csKeys.has(k)) {
+                csKeys.add(k);
+                await db.classSubjects.add({
+                  supabaseId: rcs.id,
+                  schoolId: rcs.school_id || schoolId,
+                  classId: Number(rcs.class_id),
+                  subjectId: Number(rcs.subject_id),
+                  synced: true
+                }).catch(() => null);
+              }
+            }
+          }
+
+          // 3. Merge cloud learners & heal missing learners / aliasSupabaseIds in Dexie
           if (cloudLearners && cloudLearners.length > 0) {
             const mappedCloudLearners = cloudLearners.map(cl => ({
               id: cl.id,
               supabaseId: cl.id,
-              schoolId: cl.school_id,
+              schoolId: cl.school_id || schoolId,
               fullName: cl.full_name,
               regNumber: cl.reg_number,
-              gender: cl.gender,
-              currentClassId: cl.class_id,
+              gender: cl.gender || 'Male',
+              ghanaianLanguage: cl.ghanaian_language || 'twi',
+              currentClassId: cl.class_id ? Number(cl.class_id) : null,
               status: cl.status || 'Active',
             }));
 
@@ -100,47 +194,50 @@ const MasterScoreViewer = () => {
             (localLearners || []).forEach(l => {
               lMap.set(String(l.id), l);
               if (l.supabaseId) lMap.set(String(l.supabaseId), l);
-            });
-            mappedCloudLearners.forEach(cl => {
-              if (!lMap.has(String(cl.id)) && !lMap.has(String(cl.supabaseId))) {
-                lMap.set(String(cl.id), cl);
+              if (Array.isArray(l.aliasSupabaseIds)) {
+                l.aliasSupabaseIds.forEach(aid => lMap.set(String(aid), l));
               }
             });
+
+            for (const cl of mappedCloudLearners) {
+              if (!lMap.has(String(cl.id))) {
+                const byReg = cl.regNumber
+                  ? (localLearners || []).find(l => l.regNumber && String(l.regNumber).trim().toUpperCase() === String(cl.regNumber).trim().toUpperCase())
+                  : null;
+                if (byReg) {
+                  const nextAliases = Array.from(new Set([...(byReg.aliasSupabaseIds || []), byReg.supabaseId, cl.id].filter(Boolean)));
+                  byReg.aliasSupabaseIds = nextAliases;
+                  if (!byReg.supabaseId) byReg.supabaseId = cl.id;
+                  lMap.set(String(cl.id), byReg);
+                  await db.learners.update(byReg.id, {
+                    supabaseId: byReg.supabaseId,
+                    aliasSupabaseIds: nextAliases
+                  }).catch(() => null);
+                } else {
+                  lMap.set(String(cl.id), cl);
+                  await db.learners.add({
+                    schoolId: cl.schoolId,
+                    regNumber: cl.regNumber || '',
+                    fullName: cl.fullName || '',
+                    gender: cl.gender,
+                    ghanaianLanguage: cl.ghanaianLanguage,
+                    currentClassId: cl.currentClassId,
+                    status: cl.status,
+                    supabaseId: cl.id,
+                    aliasSupabaseIds: [cl.id],
+                    synced: true,
+                    createdAt: new Date().toISOString(),
+                    updatedAt: new Date().toISOString()
+                  }).catch(() => null);
+                }
+              }
+            }
             mergedLearnersList = Array.from(new Set(lMap.values()));
             setLearners(mergedLearnersList);
           }
 
-          // 2. Merge cloud classes
-          if (cloudClasses && cloudClasses.length > 0) {
-            const cMap = new Map();
-            (localClasses || []).forEach(c => {
-              cMap.set(String(c.id), c);
-              if (c.supabaseId) cMap.set(String(c.supabaseId), c);
-            });
-            cloudClasses.forEach(cc => {
-              if (!cMap.has(String(cc.id))) {
-                cMap.set(String(cc.id), { id: cc.id, supabaseId: cc.id, name: cc.name });
-              }
-            });
-            setClasses(Array.from(new Set(cMap.values())));
-          }
-
-          // 3. Merge cloud subjects
-          if (cloudSubjects && cloudSubjects.length > 0) {
-            const sMap = new Map();
-            (Array.from(uniqueSubjMap.values()) || []).forEach(s => {
-              sMap.set(String(s.id), s);
-              if (s.supabaseId) sMap.set(String(s.supabaseId), s);
-            });
-            cloudSubjects.forEach(cs => {
-              if (!sMap.has(String(cs.id))) {
-                sMap.set(String(cs.id), { id: cs.id, supabaseId: cs.id, name: cs.name });
-              }
-            });
-            setSubjects(Array.from(new Set(sMap.values())));
-          }
-
-          // 4. Dirty-safe merge of cloud scores with local scores
+          // 4. Dirty-safe merge of cloud scores with local scores AND backfill into Dexie
+          //    so Enter Scores and Report Cards immediately have 100% parity!
           if (!scoreErr && cloudScores && cloudScores.length > 0) {
             const mappedCloud = cloudScores.map(cs => ({
               id: cs.id,
@@ -148,20 +245,61 @@ const MasterScoreViewer = () => {
               learnerId: cs.learner_id,
               classId: cs.class_id,
               subjectId: cs.subject_id,
-              caScores: cs.ca_scores || [],
+              caScores: normalizeCaScores(cs.ca_scores),
               classScore: cs.class_score ?? 0,
               examScore: cs.exam_score ?? 0,
               totalScore: cs.total_score ?? 0,
               grade: cs.grade || 'F',
               remark: cs.remark || '',
               isSubmitted: cs.is_submitted || false,
-              term: normalizeTerm(cs.term) || 'Term 1',
-              academicYear: normalizeAcademicYear(cs.academic_year) || '2025/2026',
+              term: resolveScoreTerm(cs.term, fallbackTerm),
+              academicYear: resolveScoreAcademicYear(cs.academic_year, fallbackYear),
               updatedAt: cs.updated_at,
               synced: true,
             }));
 
-            allScores = mergeScoreRecords(allScores, mappedCloud, mergedLearnersList);
+            // Backfill missing/newer cloud scores into db.scores (dirty-guarded)
+            const currentLocalScores = await db.scores.where('schoolId').equals(String(schoolId)).toArray().catch(() => []);
+            const localScoreIndex = new Map();
+            for (const ls of currentLocalScores) {
+              const lk = `${ls.learnerId}|${Number(ls.subjectId)}|${resolveScoreTerm(ls.term, fallbackTerm)}|${resolveScoreAcademicYear(ls.academicYear, fallbackYear)}`;
+              if (!localScoreIndex.has(lk) || ls.synced === false) {
+                localScoreIndex.set(lk, ls);
+              }
+            }
+
+            for (const cs of cloudScores) {
+              if (!cs?.learner_id || !cs?.subject_id) continue;
+              const cleanT = resolveScoreTerm(cs.term, fallbackTerm);
+              const cleanY = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
+              const lk = `${cs.learner_id}|${Number(cs.subject_id)}|${cleanT}|${cleanY}`;
+              const existingLocal = localScoreIndex.get(lk);
+              const dexieEntry = {
+                learnerId: cs.learner_id,
+                schoolId: cs.school_id || schoolId,
+                classId: cs.class_id,
+                subjectId: cs.subject_id,
+                caScores: normalizeCaScores(cs.ca_scores),
+                examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+                classScore: cs.class_score ?? 0,
+                totalScore: cs.total_score ?? 0,
+                grade: cs.grade || '',
+                remark: cs.remark || '',
+                isSubmitted: cs.is_submitted || false,
+                termId: null,
+                term: cleanT,
+                academicYear: cleanY,
+                updatedAt: cs.updated_at,
+                synced: true,
+              };
+              if (!existingLocal) {
+                await db.scores.add(dexieEntry).catch(() => null);
+              } else if (shouldCloudOverwriteLocal(existingLocal, cs)) {
+                await db.scores.update(existingLocal.id, dexieEntry).catch(() => null);
+              }
+            }
+
+            allScores = mergeScoreRecords(allScores, mappedCloud, mergedLearnersList, mergedSubjectsList);
           }
         } catch (cloudErr) {
           console.warn('[MasterScoreViewer] Could not fetch cloud data, reading Dexie:', cloudErr);
@@ -169,6 +307,24 @@ const MasterScoreViewer = () => {
       }
 
       setScores(allScores);
+
+      // If the initial default period has 0 scores, auto-align once to the most recent period that has scores
+      if (!autoAlignedPeriodRef.current && allScores.length > 0) {
+        autoAlignedPeriodRef.current = true;
+        const curY = normalizeAcademicYear(localSchool?.currentAcademicYear) || '2025/2026';
+        const curT = normalizeTerm(localSchool?.currentTerm) || 'Term 1';
+        const hasInDefault = allScores.some(s => yearsMatch(s.academicYear, curY) && termsMatch(s.term, curT));
+        if (!hasInDefault) {
+          const sorted = [...allScores].sort((a, b) => {
+            const ya = String(a.academicYear || '');
+            const yb = String(b.academicYear || '');
+            if (ya !== yb) return yb.localeCompare(ya);
+            return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+          });
+          if (sorted[0]?.academicYear) setSelectedAcademicYear(sorted[0].academicYear);
+          if (sorted[0]?.term) setSelectedTerm(sorted[0].term);
+        }
+      }
     } catch (err) {
       console.error('[MasterScoreViewer] Data load error:', err);
     } finally {
@@ -223,6 +379,11 @@ const MasterScoreViewer = () => {
         map[l.supabaseId] = l;
         map[String(l.supabaseId)] = l;
       }
+      if (Array.isArray(l.aliasSupabaseIds)) {
+        l.aliasSupabaseIds.forEach(aid => {
+          if (aid) map[String(aid)] = l;
+        });
+      }
       if (l.regNumber) {
         map[l.regNumber] = l;
         map[String(l.regNumber).trim()] = l;
@@ -235,20 +396,40 @@ const MasterScoreViewer = () => {
     return map;
   }, [learners]);
 
+  // Deduplicated dropdown lists (preferring IDs that actually have recorded scores)
+  const dedupedClasses = useMemo(() => {
+    const scoredClassIds = new Set(scores.map(s => String(s.classId ?? '')).filter(Boolean));
+    return dedupeCatalogByName(classes, scoredClassIds);
+  }, [classes, scores]);
+
+  const dedupedSubjects = useMemo(() => {
+    const scoredSubjectIds = new Set(scores.map(s => String(s.subjectId ?? '')).filter(Boolean));
+    return dedupeCatalogByName(subjects, scoredSubjectIds);
+  }, [subjects, scores]);
+
   // Academic Years dropdown options
   const academicYears = useMemo(() => {
-    const set = new Set(['2025/2026', '2024/2025']);
+    const set = new Set(['2026/2027', '2025/2026', '2024/2025']);
+    if (schoolInfo?.currentAcademicYear) set.add(normalizeAcademicYear(schoolInfo.currentAcademicYear));
     scores.forEach(s => { if (s.academicYear) set.add(s.academicYear); });
-    return Array.from(set);
-  }, [scores]);
+    return Array.from(set).filter(Boolean).sort().reverse();
+  }, [scores, schoolInfo?.currentAcademicYear]);
 
-  // Filtered master score records
+  // Filtered master score records (matching across sibling class & subject IDs)
   const filteredScores = useMemo(() => {
+    const siblingClassIds = selectedClass !== 'all' ? getSiblingClassIds(classes, selectedClass) : null;
+    const siblingSubjectIds = selectedSubject !== 'all' ? getSiblingSubjectIds(subjects, selectedSubject) : null;
+
     return scores.filter(sc => {
       if (selectedAcademicYear && !yearsMatch(sc.academicYear, selectedAcademicYear)) return false;
       if (selectedTerm && !termsMatch(sc.term, selectedTerm)) return false;
-      if (selectedClass !== 'all' && String(sc.classId) !== String(selectedClass)) return false;
-      if (selectedSubject !== 'all' && String(sc.subjectId) !== String(selectedSubject)) return false;
+      if (siblingClassIds) {
+        const learner = learnerMap[sc.learnerId] || learnerMap[String(sc.learnerId)];
+        const scClassMatches = sc.classId !== undefined && sc.classId !== null && siblingClassIds.has(String(sc.classId));
+        const learnerClassMatches = learner?.currentClassId !== undefined && learner?.currentClassId !== null && siblingClassIds.has(String(learner.currentClassId));
+        if (!scClassMatches && !learnerClassMatches) return false;
+      }
+      if (siblingSubjectIds && !siblingSubjectIds.has(String(sc.subjectId))) return false;
       if (statusFilter === 'submitted' && !sc.isSubmitted) return false;
       if (statusFilter === 'draft' && sc.isSubmitted) return false;
 
@@ -278,7 +459,31 @@ const MasterScoreViewer = () => {
       }
       return true;
     });
-  }, [scores, selectedAcademicYear, selectedTerm, selectedClass, selectedSubject, statusFilter, searchQuery, learnerMap, subjectMap, classMap]);
+  }, [scores, selectedAcademicYear, selectedTerm, selectedClass, selectedSubject, statusFilter, searchQuery, learnerMap, subjectMap, classMap, classes, subjects, learners]);
+
+  const openInScoreEntry = useCallback((classIdOverride = null, subjectIdOverride = null, termOverride = null, yearOverride = null) => {
+    const params = new URLSearchParams();
+    const targetCls = classIdOverride ?? (selectedClass !== 'all' ? selectedClass : '');
+    const targetSub = subjectIdOverride ?? (selectedSubject !== 'all' ? selectedSubject : '');
+    const targetTerm = termOverride || selectedTerm;
+    const targetYear = yearOverride || selectedAcademicYear;
+    if (targetCls) params.set('classId', String(targetCls));
+    if (targetSub) params.set('subjectId', String(targetSub));
+    if (targetTerm) params.set('term', String(targetTerm));
+    if (targetYear) params.set('academicYear', String(targetYear));
+    navigate(`/scores?${params.toString()}`);
+  }, [navigate, selectedClass, selectedSubject, selectedTerm, selectedAcademicYear]);
+
+  const openInReportCards = useCallback((classIdOverride = null, termOverride = null, yearOverride = null) => {
+    const params = new URLSearchParams();
+    const targetCls = classIdOverride ?? (selectedClass !== 'all' ? selectedClass : '');
+    const targetTerm = termOverride || selectedTerm;
+    const targetYear = yearOverride || selectedAcademicYear;
+    if (targetCls) params.set('classId', String(targetCls));
+    if (targetTerm) params.set('term', String(targetTerm));
+    if (targetYear) params.set('academicYear', String(targetYear));
+    navigate(`/reports?${params.toString()}`);
+  }, [navigate, selectedClass, selectedTerm, selectedAcademicYear]);
 
   // Summary Metrics
   const metrics = useMemo(() => {
@@ -434,7 +639,47 @@ const MasterScoreViewer = () => {
             <span style={{ fontWeight: 600, color: '#09090B' }}>Master Scores Audit</span>
           </div>
 
-          <div className="audit-header-actions" style={{ display: 'flex', gap: '8px' }}>
+          <div className="audit-header-actions" style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button
+              onClick={() => openInScoreEntry()}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                padding: '0.5rem 0.95rem',
+                borderRadius: '8px',
+                border: '1px solid #09090B',
+                background: '#09090B',
+                color: '#FFFFFF',
+                cursor: 'pointer',
+                transition: 'all 0.15s ease'
+              }}
+            >
+              <i className="fas fa-pen-to-square"></i> Enter / Edit Scores
+            </button>
+
+            <button
+              onClick={() => openInReportCards()}
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '0.82rem',
+                fontWeight: 700,
+                padding: '0.5rem 0.95rem',
+                borderRadius: '8px',
+                border: '1px solid #BFDBFE',
+                background: '#EFF6FF',
+                color: '#1D4ED8',
+                cursor: 'pointer',
+                transition: 'all 0.15s ease'
+              }}
+            >
+              <i className="fas fa-file-invoice"></i> Report Cards
+            </button>
+
             <button
               onClick={exportToCSV}
               disabled={filteredScores.length === 0}
@@ -574,7 +819,7 @@ const MasterScoreViewer = () => {
               style={{ width: '100%', padding: '0.55rem 0.75rem', fontSize: '0.85rem' }}
             >
               <option value="all">All Classes</option>
-              {classes.map(c => (
+              {dedupedClasses.map(c => (
                 <option key={c.id} value={c.id}>{c.name}</option>
               ))}
             </select>
@@ -586,7 +831,7 @@ const MasterScoreViewer = () => {
               style={{ width: '100%', padding: '0.55rem 0.75rem', fontSize: '0.85rem' }}
             >
               <option value="all">All Subjects</option>
-              {subjects.map(s => (
+              {dedupedSubjects.map(s => (
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
             </select>
@@ -630,6 +875,7 @@ const MasterScoreViewer = () => {
                       <th style={{ textAlign: 'center' }}>Total (100%)</th>
                       <th style={{ textAlign: 'center' }}>Grade</th>
                       <th style={{ textAlign: 'center' }}>Status</th>
+                      <th style={{ textAlign: 'right', paddingRight: '1rem' }}>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -646,12 +892,13 @@ const MasterScoreViewer = () => {
                         ? (learner.fullName || learner.full_name || `${learner.firstName || ''} ${learner.lastName || ''}`.trim() || learner.name || 'Unknown Learner') 
                         : 'Unknown Learner';
                       const regNo = learner?.regNumber || learner?.reg_number || learner?.enrollmentCode || '—';
-                      const className = classMap[sc.classId] || 'Unassigned';
+                      const effectiveClassId = sc.classId || learner?.currentClassId;
+                      const className = classMap[effectiveClassId] || 'Unassigned';
                       const subjectName = subjectMap[sc.subjectId] || 'Unassigned';
                       const gBadge = getGradeBadge(sc.grade);
 
                       return (
-                        <tr key={sc.id} style={{ borderBottom: '1px solid #F1F5F9' }}>
+                        <tr key={sc.id || `${sc.learnerId}_${sc.subjectId}_${sc.term}_${sc.academicYear}`} style={{ borderBottom: '1px solid #F1F5F9' }}>
                           <td style={{ padding: '0.65rem 1rem' }}>
                             <div style={{ fontWeight: 800, color: 'var(--text-main)' }}>{fullName}</div>
                             <div style={{ fontSize: '0.72rem', color: 'var(--text-muted)', fontFamily: 'monospace' }}>Reg: {regNo}</div>
@@ -682,6 +929,43 @@ const MasterScoreViewer = () => {
                               {sc.isSubmitted ? 'Submitted' : 'Draft'}
                             </span>
                           </td>
+                          <td style={{ textAlign: 'right', paddingRight: '1rem', whiteSpace: 'nowrap' }}>
+                            <button
+                              type="button"
+                              onClick={() => openInScoreEntry(effectiveClassId, sc.subjectId, sc.term, sc.academicYear)}
+                              title="Open this class & subject in Enter Scores"
+                              style={{
+                                padding: '3px 9px',
+                                borderRadius: '6px',
+                                border: '1px solid #E4E4E7',
+                                background: '#FFFFFF',
+                                color: '#09090B',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: 'pointer',
+                                marginRight: '5px'
+                              }}
+                            >
+                              <i className="fas fa-pen-to-square" style={{ marginRight: '4px' }}></i>Edit
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => openInReportCards(effectiveClassId, sc.term, sc.academicYear)}
+                              title="View class report cards"
+                              style={{
+                                padding: '3px 9px',
+                                borderRadius: '6px',
+                                border: '1px solid #BFDBFE',
+                                background: '#EFF6FF',
+                                color: '#1D4ED8',
+                                fontSize: '0.72rem',
+                                fontWeight: 700,
+                                cursor: 'pointer'
+                              }}
+                            >
+                              <i className="fas fa-file-invoice"></i>
+                            </button>
+                          </td>
                         </tr>
                       );
                     })}
@@ -704,13 +988,14 @@ const MasterScoreViewer = () => {
                     ? (learner.fullName || learner.full_name || `${learner.firstName || ''} ${learner.lastName || ''}`.trim() || learner.name || 'Unknown Learner') 
                     : 'Unknown Learner';
                   const regNo = learner?.regNumber || learner?.reg_number || learner?.enrollmentCode || '—';
-                  const className = classMap[sc.classId] || 'Unassigned';
+                  const effectiveClassId = sc.classId || learner?.currentClassId;
+                  const className = classMap[effectiveClassId] || 'Unassigned';
                   const subjectName = subjectMap[sc.subjectId] || 'Unassigned';
                   const gBadge = getGradeBadge(sc.grade);
 
                   return (
                     <div
-                      key={sc.id}
+                      key={sc.id || `${sc.learnerId}_${sc.subjectId}_${sc.term}_${sc.academicYear}`}
                       style={{
                         background: '#FFFFFF',
                         border: '1px solid #E2E8F0',
@@ -788,6 +1073,43 @@ const MasterScoreViewer = () => {
                           <div style={{ fontSize: '0.65rem', color: '#2563eb', textTransform: 'uppercase', fontWeight: 800 }}>Total (100%)</div>
                           <div style={{ fontSize: '0.95rem', fontWeight: 900, color: '#09090b', marginTop: '1px' }}>{sc.totalScore ?? '—'}</div>
                         </div>
+                      </div>
+
+                      <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          onClick={() => openInScoreEntry(effectiveClassId, sc.subjectId, sc.term, sc.academicYear)}
+                          style={{
+                            flex: 1,
+                            padding: '0.42rem 0.65rem',
+                            borderRadius: '8px',
+                            border: '1px solid #E4E4E7',
+                            background: '#FFFFFF',
+                            color: '#09090B',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <i className="fas fa-pen-to-square" style={{ marginRight: '5px' }}></i>Edit in Enter Scores
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openInReportCards(effectiveClassId, sc.term, sc.academicYear)}
+                          style={{
+                            flex: 1,
+                            padding: '0.42rem 0.65rem',
+                            borderRadius: '8px',
+                            border: '1px solid #BFDBFE',
+                            background: '#EFF6FF',
+                            color: '#1D4ED8',
+                            fontSize: '0.75rem',
+                            fontWeight: 700,
+                            cursor: 'pointer'
+                          }}
+                        >
+                          <i className="fas fa-file-invoice" style={{ marginRight: '5px' }}></i>Report Card
+                        </button>
                       </div>
                     </div>
                   );

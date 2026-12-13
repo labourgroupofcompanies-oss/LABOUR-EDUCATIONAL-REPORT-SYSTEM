@@ -1,5 +1,14 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { termKey, yearKey, resolveEffectiveSubjectList, scoreMatchesLearner } from '../../utils/scoreKeyUtils';
+import {
+  termKey,
+  yearKey,
+  dedupeCatalogByName,
+  getSiblingClassIds,
+  getSiblingSubjectIds,
+  buildLearnerCanonicalMap,
+  resolveEffectiveSubjectList,
+  scoreMatchesLearner
+} from '../../utils/scoreKeyUtils';
 
 const ClassBroadsheetModal = ({
   isOpen,
@@ -58,12 +67,10 @@ const ClassBroadsheetModal = ({
 
   // ── Broadsheet Computation Engine ──────────────────────────────────────────
   const broadsheetData = useMemo(() => {
-    let targetLearners = learners || [];
-    if (currentClassId && currentClassId !== 'all') {
-      targetLearners = targetLearners.filter(l =>
-        String(l.currentClassId || l.classId || l.class_id) === String(currentClassId)
-      );
-    }
+    const canonicalLearnerMap = buildLearnerCanonicalMap(learners || []);
+    const siblingClassIds = (currentClassId && currentClassId !== 'all')
+      ? getSiblingClassIds(classes || [], currentClassId)
+      : null;
 
     const selectedNormTerm = termKey(currentTerm);
     const selectedNormYear = yearKey(currentAcademicYear);
@@ -77,31 +84,52 @@ const ClassBroadsheetModal = ({
       return termMatch && yearMatch;
     });
 
+    let targetLearners = learners || [];
+    if (siblingClassIds) {
+      const historicalCanonIds = new Set();
+      matchingTermScores.forEach(sc => {
+        const scClass = sc.classId ?? sc.class_id;
+        if (scClass !== undefined && scClass !== null && siblingClassIds.has(String(scClass))) {
+          const rawLid = String(sc.learnerId ?? sc.learner_id ?? '').trim();
+          if (rawLid) {
+            historicalCanonIds.add(rawLid);
+            if (canonicalLearnerMap.has(rawLid)) historicalCanonIds.add(canonicalLearnerMap.get(rawLid));
+          }
+        }
+      });
+
+      const seenCanon = new Set();
+      targetLearners = targetLearners.filter(l => {
+        const lCls = l.currentClassId ?? l.classId ?? l.class_id;
+        const activeMatch = lCls !== undefined && lCls !== null && siblingClassIds.has(String(lCls));
+        const canon = canonicalLearnerMap.get(String(l.supabaseId || l.id)) || String(l.id);
+        const histMatch = historicalCanonIds.has(canon) || historicalCanonIds.has(String(l.id)) || (l.supabaseId && historicalCanonIds.has(String(l.supabaseId)));
+        if ((activeMatch || histMatch) && !seenCanon.has(canon)) {
+          seenCanon.add(canon);
+          return true;
+        }
+        return false;
+      });
+    }
+
     const classLearnerScores = matchingTermScores.filter(sc =>
-      targetLearners.some(l => scoreMatchesLearner(sc, l))
+      targetLearners.some(l => scoreMatchesLearner(sc, l, canonicalLearnerMap))
     );
 
-    let targetSubjects = subjects || [];
+    let targetSubjects = dedupeCatalogByName(subjects || []);
     if (currentClassId && currentClassId !== 'all') {
-      const effective = resolveEffectiveSubjectList(classSubjects || [], targetSubjects, currentClassId, classLearnerScores);
+      const effective = resolveEffectiveSubjectList(classSubjects || [], subjects || [], currentClassId, classLearnerScores, classes || []);
       if (effective.length > 0) {
         targetSubjects = effective;
       }
     }
 
-    // Deduplicate subjects by normalized name
-    const seenNames = new Set();
-    targetSubjects = targetSubjects.filter(s => {
-      const nameKey = (s.name || '').trim().toLowerCase();
-      if (!nameKey || seenNames.has(nameKey)) return false;
-      seenNames.add(nameKey);
-      return true;
-    });
-
-    // Build multi-key score lookup map strictly from matchingTermScores
+    // Build multi-key score lookup map strictly from matchingTermScores (including canonical learner key)
     const scoreMap = new Map();
     matchingTermScores.forEach(sc => {
-      const lIdKeys = [sc.learnerId, sc.learner_id, String(sc.learnerId), String(sc.learner_id)].filter(Boolean);
+      const rawLid = String(sc.learnerId ?? sc.learner_id ?? '').trim();
+      const canonLid = canonicalLearnerMap.get(rawLid);
+      const lIdKeys = [sc.learnerId, sc.learner_id, rawLid, canonLid].filter(Boolean);
       const sIdKeys = [sc.subjectId, sc.subject_id, String(sc.subjectId), String(sc.subject_id)].filter(Boolean);
 
       for (const lk of lIdKeys) {
@@ -112,13 +140,28 @@ const ClassBroadsheetModal = ({
     });
 
     const rows = targetLearners.map(l => {
-      const lKeys = [l.id, String(l.id), l.supabaseId, l.regNumber, l.enrollmentCode].filter(Boolean);
+      const canonLid = canonicalLearnerMap.get(String(l.supabaseId || l.id));
+      const lKeys = [
+        l.id,
+        String(l.id),
+        l.supabaseId,
+        canonLid,
+        ...(Array.isArray(l.aliasSupabaseIds) ? l.aliasSupabaseIds : []),
+        l.regNumber,
+        l.enrollmentCode
+      ].filter(Boolean);
       let grandTotal = 0;
       let count = 0;
       const subScores = {};
 
       targetSubjects.forEach(s => {
-        const sKeys = [s.id, String(s.id), s.supabaseId, (s.name || '').trim().toLowerCase()].filter(Boolean);
+        const sKeys = Array.from(new Set([
+          s.id,
+          String(s.id),
+          s.supabaseId,
+          ...(Array.isArray(s.aliasIds) ? s.aliasIds : []),
+          ...Array.from(getSiblingSubjectIds(subjects || [], s.id))
+        ].filter(Boolean)));
         let sc = null;
 
         for (const lk of lKeys) {
@@ -132,11 +175,9 @@ const ClassBroadsheetModal = ({
         // Direct fallback search strictly within matchingTermScores (never leak another term!)
         if (!sc && matchingTermScores.length > 0) {
           sc = matchingTermScores.find(item => {
-            const itemLId = String(item.learnerId || item.learner_id || '');
             const itemSId = String(item.subjectId || item.subject_id || '');
-            const matchL = lKeys.some(k => String(k) === itemLId);
             const matchS = sKeys.some(k => String(k) === itemSId);
-            return matchL && matchS;
+            return matchS && scoreMatchesLearner(item, l, canonicalLearnerMap);
           });
         }
 
