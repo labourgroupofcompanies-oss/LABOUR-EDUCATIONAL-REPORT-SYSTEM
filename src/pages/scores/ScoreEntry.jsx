@@ -28,7 +28,11 @@ import {
   scoreMatchesLearner,
   shouldCloudOverwriteLocal,
   isUuid,
-  toEpochMs
+  toEpochMs,
+  isAdminRole,
+  dedupeLearnersByCanonical,
+  findStrandedLocalScores,
+  selectBestDefaultPeriod
 } from '../../utils/scoreKeyUtils';
 
 const DEFAULT_CA_BREAKDOWN = [
@@ -119,7 +123,7 @@ const ScoreEntry = () => {
   const [isDirty, setIsDirty] = useState(false);
   const [isBatchSubmitted, setIsBatchSubmitted] = useState(false);
   const { user } = useAuth();
-  const isHeadteacherOrAdmin = !user || ['super_admin', 'headteacher', 'admin', 'school_admin'].includes(user.role) || user.isImpersonating;
+  const isHeadteacherOrAdmin = !user || isAdminRole(user);
 
   const [selectedTerm, setSelectedTerm] = useState(normalizeTerm(queryTerm) || 'Term 1');
   const [selectedAcademicYear, setSelectedAcademicYear] = useState(normalizeAcademicYear(queryAcademicYear) || '');
@@ -197,20 +201,23 @@ const ScoreEntry = () => {
   );
 
   // Sync current school settings for term/year defaults, NEVER leaving selectedAcademicYear empty
-  const periodInitRef = useRef(Boolean(queryAcademicYear));
+  const periodInitRef = useRef(Boolean(queryAcademicYear && queryTerm));
   useEffect(() => {
     if (isDirty) return; // Protect unsaved score inputs from default updates
     if (queryAcademicYear) {
       setSelectedAcademicYear(normalizeAcademicYear(queryAcademicYear));
     } else if (!periodInitRef.current && schoolInfo?.currentAcademicYear) {
       setSelectedAcademicYear(normalizeAcademicYear(schoolInfo.currentAcademicYear));
-      periodInitRef.current = true;
     }
 
     if (queryTerm) {
       setSelectedTerm(normalizeTerm(queryTerm));
     } else if (!periodInitRef.current && schoolInfo?.currentTerm) {
       setSelectedTerm(normalizeTerm(schoolInfo.currentTerm));
+    }
+
+    if (schoolInfo && (schoolInfo.currentAcademicYear || schoolInfo.currentTerm)) {
+      periodInitRef.current = true;
     }
   }, [schoolInfo, isDirty, queryAcademicYear, queryTerm]);
 
@@ -225,12 +232,8 @@ const ScoreEntry = () => {
       setSelectedAcademicYear(normalizeAcademicYear(currentYrObj.name));
       return;
     }
-    const scoreYear = (allSchoolScores || [])
-      .map(s => normalizeAcademicYear(s.academicYear || s.academic_year))
-      .filter(Boolean)
-      .sort()
-      .reverse()[0];
-    setSelectedAcademicYear(scoreYear || '2025/2026');
+    const bestPeriod = selectBestDefaultPeriod(allSchoolScores || [], '2025/2026', selectedTerm || 'Term 1');
+    setSelectedAcademicYear(bestPeriod.academicYear || '2025/2026');
   }, [selectedAcademicYear, schoolInfo, academicYearsList, allSchoolScores]);
 
   const availableAcademicYears = useMemo(() => {
@@ -683,7 +686,7 @@ const ScoreEntry = () => {
       const allLearners = await db.learners
         .filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId))
         .toArray();
-      const canonicalLearnerMap = buildLearnerCanonicalMap(allLearners);
+      const canonicalLearnerMap = buildLearnerCanonicalMap(allLearners, localClassesList);
 
       // 1. Currently active learners in this class (or any duplicate-named sibling class ID)
       const activeLearners = allLearners.filter(l =>
@@ -723,39 +726,34 @@ const ScoreEntry = () => {
       }
 
       if (historicalCanonicalKeys.size === 0) {
-        return activeLearners
-          .filter(l => l.status !== 'Alumni' && l.status !== 'Graduated')
-          .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+        return dedupeLearnersByCanonical(
+          activeLearners.filter(l => l.status !== 'Alumni' && l.status !== 'Graduated'),
+          localClassesList,
+          siblingClassIds,
+          canonicalLearnerMap
+        ).sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
       }
 
-      const seen = new Set();
-      const combined = [];
-
+      const candidatePool = [];
       activeLearners.forEach(l => {
         if (l.status !== 'Alumni' && l.status !== 'Graduated') {
-          const canon = canonicalLearnerMap.get(String(l.supabaseId || l.id)) || String(l.id);
-          if (!seen.has(canon)) {
-            seen.add(canon);
-            combined.push(l);
-          }
+          candidatePool.push(l);
         }
       });
 
       allLearners.forEach(l => {
         const canon = canonicalLearnerMap.get(String(l.supabaseId || l.id)) || String(l.id);
-        if (!seen.has(canon)) {
-          const matchesHist = historicalCanonicalKeys.has(canon) ||
-            historicalCanonicalKeys.has(String(l.id)) ||
-            (l.supabaseId && historicalCanonicalKeys.has(String(l.supabaseId))) ||
-            (Array.isArray(l.aliasSupabaseIds) && l.aliasSupabaseIds.some(a => historicalCanonicalKeys.has(String(a))));
-          if (matchesHist) {
-            seen.add(canon);
-            combined.push(l);
-          }
+        const matchesHist = historicalCanonicalKeys.has(canon) ||
+          historicalCanonicalKeys.has(String(l.id)) ||
+          (l.supabaseId && historicalCanonicalKeys.has(String(l.supabaseId))) ||
+          (Array.isArray(l.aliasSupabaseIds) && l.aliasSupabaseIds.some(a => historicalCanonicalKeys.has(String(a))));
+        if (matchesHist) {
+          candidatePool.push(l);
         }
       });
 
-      return combined.sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
+      return dedupeLearnersByCanonical(candidatePool, localClassesList, siblingClassIds, canonicalLearnerMap)
+        .sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
     },
     [selectedClass, selectedAcademicYear, selectedTerm, schoolId]
   );
@@ -800,11 +798,11 @@ const ScoreEntry = () => {
           db.schools.get(currentSid).catch(() => null)
         ]);
 
-        const fallbackTerm = normalizeTerm(localSchool?.currentTerm) || 'Term 1';
-        const fallbackYear = normalizeAcademicYear(localSchool?.currentAcademicYear) || '2025/2026';
+        const fallbackTerm = normalizeTerm(localSchool?.currentTerm) || selectedTerm || 'Term 1';
+        const fallbackYear = normalizeAcademicYear(localSchool?.currentAcademicYear) || selectedAcademicYear || '2025/2026';
         const siblingClassIds = getSiblingClassIds(localClassesList, selectedClass);
         const siblingSubjectIds = getSiblingSubjectIds(localSubjectsList, selectedSubject);
-        const canonicalLearnerMap = buildLearnerCanonicalMap(localLearners);
+        const canonicalLearnerMap = buildLearnerCanonicalMap(localLearners, localClassesList);
 
         const classLearnersList = localLearners.filter(l =>
           l.currentClassId !== undefined && l.currentClassId !== null && siblingClassIds.has(String(l.currentClassId))
@@ -915,6 +913,25 @@ const ScoreEntry = () => {
             if (cancelled || error || !rawCloudScores) return;
 
             const cloudScores = rawCloudScores.filter(recordBelongsToSheet);
+
+            // Detect any local scores on this sheet that have marks locally (even if synced: true)
+            // yet are missing, empty, or unsubmitted in Supabase — and automatically push them up!
+            const strandedOnSheet = findStrandedLocalScores(
+              localExisting,
+              cloudScores,
+              localLearners,
+              localSubjectsList,
+              localClassesList
+            );
+            if (strandedOnSheet.length > 0) {
+              const idsToRequeue = strandedOnSheet.filter(s => s.id !== undefined && s.synced !== false).map(s => s.id);
+              if (idsToRequeue.length > 0) {
+                console.log(`[ScoreEntry] 🔄 Detected ${idsToRequeue.length} stranded local score(s) on current sheet — queueing for upload...`);
+                await db.scores.where('id').anyOf(idsToRequeue).modify({ synced: false }).catch(() => null);
+              }
+              await sweepUnsyncedScoresToOutbox(user.schoolId);
+              drainOutbox();
+            }
 
             if (cloudScores.length > 0) {
               let updatedAny = false;

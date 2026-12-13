@@ -3,7 +3,7 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import Layout from '../../components/layout/Layout';
 import { db } from '../../lib/db';
 import { supabase } from '../../lib/supabase';
-import { enqueueSync } from '../../services/syncEngine';
+import { enqueueSync, sweepUnsyncedScoresToOutbox, drainOutbox } from '../../services/syncEngine';
 import LearnerPhoto from '../../components/common/LearnerPhoto';
 
 import { useAuth } from '../../store/AuthContext';
@@ -36,10 +36,24 @@ import {
   mergeScoreRecords,
   resolveEffectiveSubjectList,
   resolveScoreCardNumbers,
-  toEpochMs
+  toEpochMs,
+  isAdminRole,
+  dedupeLearnersByCanonical,
+  mergeCatalogWithCloud,
+  mergeClassSubjectsWithCloud,
+  mergeLearnersWithCloud,
+  mergeSummariesWithCloud,
+  findStrandedLocalScores,
+  selectBestDefaultPeriod
 } from '../../utils/scoreKeyUtils';
 
 // ─── Pure helpers ─────────────────────────────────────────────────────────────
+const DEFAULT_CA_BREAKDOWN = [
+  { id: 'tests', label: 'Class Tests', count: 2, maxScore: 15, enabled: true },
+  { id: 'assignments', label: 'Group work', count: 2, maxScore: 10, enabled: true },
+  { id: 'projects', label: 'Project Work', count: 1, maxScore: 10, enabled: true }
+];
+
 const DEFAULT_GRADING_SCALE = [
   { min: 80, max: 100, grade: '1', remark: 'HIGHEST' },
   { min: 70, max: 79,  grade: '2', remark: 'HIGHER' },
@@ -1019,7 +1033,7 @@ const Reports = () => {
   const queryYear = searchParams.get('academicYear') || searchParams.get('year');
 
   const { user } = useAuth();
-  const isAdmin = Boolean(user && (['super_admin', 'headteacher', 'admin', 'school_admin'].includes(user.role) || user.isImpersonating));
+  const isAdmin = isAdminRole(user);
 
   // Live queries — all scoped to current school to prevent cross-school data loading
   const schoolId = user?.schoolId;
@@ -1031,16 +1045,25 @@ const Reports = () => {
   const [generateMode,  setGenerateMode]  = useState('all'); // 'all' | 'individual'
   const [selectedIndividualId, setSelectedIndividualId] = useState('');
   const [excludePortalAccess, setExcludePortalAccess] = useState(true);
+  const periodInitializedRef = useRef(Boolean(queryYear || queryTerm));
   const autoAlignedPeriodRef = useRef(Boolean(queryYear || queryTerm));
 
   useEffect(() => {
     if (queryClass) setSelectedClass(queryClass);
   }, [queryClass]);
   useEffect(() => {
-    if (queryTerm) setSelectedTerm(normalizeTerm(queryTerm));
+    if (queryTerm) {
+      periodInitializedRef.current = true;
+      autoAlignedPeriodRef.current = true;
+      setSelectedTerm(normalizeTerm(queryTerm));
+    }
   }, [queryTerm]);
   useEffect(() => {
-    if (queryYear) setAcademicYear(normalizeAcademicYear(queryYear));
+    if (queryYear) {
+      periodInitializedRef.current = true;
+      autoAlignedPeriodRef.current = true;
+      setAcademicYear(normalizeAcademicYear(queryYear));
+    }
   }, [queryYear]);
 
   const [subStatus, setSubStatus] = useState(() => getCachedSubscriptionLockState(schoolId));
@@ -1127,24 +1150,24 @@ const Reports = () => {
       setIsApprovingPayment(false);
     }
   };
-  const classes            = useLiveQuery(
-    () => schoolId ? db.classes.where('schoolId').equals(schoolId).toArray() : [],
+  const localClasses       = useLiveQuery(
+    () => schoolId ? db.classes.filter(c => String(c.schoolId) === String(schoolId) || String(c.school_id || '') === String(schoolId)).toArray() : [],
     [schoolId]
   );
-  const subjects           = useLiveQuery(
-    () => schoolId ? db.subjects.where('schoolId').equals(schoolId).toArray() : [],
+  const localSubjects      = useLiveQuery(
+    () => schoolId ? db.subjects.filter(s => !s.schoolId || String(s.schoolId) === String(schoolId) || String(s.school_id || '') === String(schoolId)).toArray() : [],
     [schoolId]
   );
-  const classSubjects      = useLiveQuery(
-    () => schoolId ? db.classSubjects.where('schoolId').equals(schoolId).toArray() : [],
+  const localClassSubjects = useLiveQuery(
+    () => schoolId ? db.classSubjects.filter(cs => String(cs.schoolId) === String(schoolId) || String(cs.school_id || '') === String(schoolId)).toArray() : [],
     [schoolId]
   );
-  const learners           = useLiveQuery(
+  const localLearners      = useLiveQuery(
     () => schoolId ? db.learners.filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)).toArray() : [],
     [schoolId]
   );
 
-  const reportSummaries    = useLiveQuery(
+  const localReportSummaries = useLiveQuery(
     () => schoolId ? db.reportSummaries.filter(r => String(r.schoolId) === String(schoolId) || String(r.school_id || '') === String(schoolId)).toArray() : [],
     [schoolId]
   );
@@ -1196,16 +1219,18 @@ const Reports = () => {
   }, [headteacherProfile]);
   const globalSettings     = useLiveQuery(
     async () => {
-      if (schoolId) {
-        const bySchool = await db.settings.get(schoolId);
-        if (bySchool) return bySchool;
-      }
-      return await db.settings.get('global');
+      const [bySchool, globalRow] = await Promise.all([
+        schoolId ? db.settings.get(schoolId).catch(() => null) : Promise.resolve(null),
+        db.settings.get('global').catch(() => null),
+      ]);
+      if (bySchool && Array.isArray(bySchool.caBreakdown) && bySchool.caBreakdown.length > 0) return bySchool;
+      if (globalRow && Array.isArray(globalRow.caBreakdown) && globalRow.caBreakdown.length > 0) return globalRow;
+      return bySchool || globalRow || null;
     },
     [schoolId]
   );
   const schoolInfo         = useLiveQuery(
-    () => user?.schoolId ? db.schools.get(user.schoolId) : null, [user]
+    () => user?.schoolId ? db.schools.filter(s => String(s.id) === String(user.schoolId)).first() : null, [user?.schoolId]
   );
   const academicYearsList  = useLiveQuery(
     () => schoolId ? db.academicYears.where('schoolId').equals(schoolId).toArray() : [],
@@ -1217,7 +1242,68 @@ const Reports = () => {
     [schoolId]
   );
   const [cloudScores, setCloudScores] = useState([]);
+  const [cloudClasses, setCloudClasses] = useState([]);
+  const [cloudSubjects, setCloudSubjects] = useState([]);
+  const [cloudClassSubjects, setCloudClassSubjects] = useState([]);
+  const [cloudLearners, setCloudLearners] = useState([]);
+  const [cloudSummaries, setCloudSummaries] = useState([]);
   const [cloudScoresLoading, setCloudScoresLoading] = useState(false);
+  const [authRefreshTick, setAuthRefreshTick] = useState(0);
+
+  // Re-trigger cloud pull whenever JWT refreshes (e.g. Super Admin impersonation claim refresh) or device comes online
+  useEffect(() => {
+    const bump = () => setAuthRefreshTick(t => t + 1);
+    window.addEventListener('online', bump);
+    const { data: sub } = supabase.auth.onAuthStateChange((event) => {
+      if (event === 'TOKEN_REFRESHED' || event === 'SIGNED_IN' || event === 'USER_UPDATED') {
+        bump();
+      }
+    });
+    return () => {
+      window.removeEventListener('online', bump);
+      sub?.subscription?.unsubscribe?.();
+    };
+  }, []);
+
+  // Unified live + offline catalogs (immune to stale local tombstones or Dexie sync lag)
+  const classes = useMemo(
+    () => mergeCatalogWithCloud(localClasses || [], cloudClasses || []),
+    [localClasses, cloudClasses]
+  );
+  const subjects = useMemo(
+    () => mergeCatalogWithCloud(localSubjects || [], cloudSubjects || []),
+    [localSubjects, cloudSubjects]
+  );
+  const classSubjects = useMemo(
+    () => mergeClassSubjectsWithCloud(localClassSubjects || [], cloudClassSubjects || []),
+    [localClassSubjects, cloudClassSubjects]
+  );
+  const learners = useMemo(
+    () => mergeLearnersWithCloud(localLearners || [], cloudLearners || [], classes || []),
+    [localLearners, cloudLearners, classes]
+  );
+  const reportSummaries = useMemo(
+    () => mergeSummariesWithCloud(localReportSummaries || [], cloudSummaries || [], learners || [], classes || []),
+    [localReportSummaries, cloudSummaries, learners, classes]
+  );
+
+  // Effective assessment settings (matches ScoreEntry.jsx fallback when globalSettings lacks active CA columns)
+  const effectiveSettings = useMemo(() => {
+    const activeCols = Array.isArray(globalSettings?.caBreakdown)
+      ? globalSettings.caBreakdown.reduce((sum, comp) => sum + Math.max(0, parseInt(comp?.count, 10) || 0), 0)
+      : 0;
+    if (globalSettings && activeCols > 0) return globalSettings;
+    return {
+      id: schoolId || 'global',
+      caWeight: globalSettings?.caWeight ?? 30,
+      examWeight: globalSettings?.examWeight ?? 70,
+      caModel: globalSettings?.caModel || 'simple_mean',
+      caBestNCount: globalSettings?.caBestNCount || '',
+      caBreakdown: DEFAULT_CA_BREAKDOWN,
+      gradingScale: globalSettings?.gradingScale?.length > 0 ? globalSettings.gradingScale : DEFAULT_GRADING_SCALE,
+      ...(globalSettings?.beceBest6Enabled !== undefined ? { beceBest6Enabled: globalSettings.beceBest6Enabled } : {})
+    };
+  }, [globalSettings, schoolId]);
 
   // Fetch ALL school scores & heal missing metadata (classes, subjects, classSubjects, learners, settings)
   // WITHOUT rigid PostgREST `.eq('academic_year').eq('term')` filters so unnormalized/legacy rows,
@@ -1249,6 +1335,11 @@ const Reports = () => {
 
         if (cancelled) return;
 
+        if (Array.isArray(remoteClasses)) setCloudClasses(remoteClasses);
+        if (Array.isArray(remoteSubjects)) setCloudSubjects(remoteSubjects);
+        if (Array.isArray(remoteClassSubs)) setCloudClassSubjects(remoteClassSubs);
+        if (Array.isArray(remoteLearners)) setCloudLearners(remoteLearners);
+
         // 0. Heal school profile & assessment settings if needed
         let fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
         let fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
@@ -1275,15 +1366,19 @@ const Reports = () => {
 
         const remoteSettings = remoteSettingsList?.[0];
         if (remoteSettings) {
-          await db.settings.put({
-            id: 'global',
+          const settingsPayload = {
             caWeight: remoteSettings.ca_weight,
             examWeight: remoteSettings.exam_weight,
             caModel: remoteSettings.ca_model,
             caBestNCount: remoteSettings.ca_best_n || '',
             caBreakdown: remoteSettings.ca_breakdown || [],
             gradingScale: remoteSettings.grading_scale || []
-          }).catch(() => null);
+          };
+          await db.settings.put({ id: 'global', ...settingsPayload }).catch(() => null);
+          const bySchool = await db.settings.get(sid).catch(() => null);
+          if (bySchool) {
+            await db.settings.put({ id: sid, ...settingsPayload }).catch(() => null);
+          }
         }
 
         // 1. Ensure all remote classes exist in Dexie without deleting sibling IDs
@@ -1299,6 +1394,8 @@ const Reports = () => {
                 category: rc.category,
                 createdAt: rc.created_at
               }).catch(() => null);
+            } else if (!loc.schoolId) {
+              await db.classes.update(rc.id, { schoolId: rc.school_id || sid }).catch(() => null);
             }
           }
         }
@@ -1314,6 +1411,8 @@ const Reports = () => {
                 name: rs.name,
                 createdAt: rs.created_at
               }).catch(() => null);
+            } else if (!loc.schoolId) {
+              await db.subjects.update(rs.id, { schoolId: rs.school_id || sid }).catch(() => null);
             }
           }
         }
@@ -1436,8 +1535,8 @@ const Reports = () => {
               const cleanT = resolveScoreTerm(cs.term, fallbackTerm);
               const cleanY = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
               const matchingLocals = await db.scores
-                .where('schoolId').equals(String(sid))
                 .filter(s =>
+                  String(s.schoolId || s.school_id || '') === String(sid) &&
                   (String(s.learnerId) === String(cs.learner_id) || (altLocalId && String(s.learnerId) === altLocalId)) &&
                   Number(s.subjectId) === Number(cs.subject_id) &&
                   termsMatch(resolveScoreTerm(s.term, fallbackTerm), cleanT) &&
@@ -1477,6 +1576,27 @@ const Reports = () => {
               }
             } catch (_) { /* non-critical local cache write */ }
           }
+
+          // Recover & auto-upload any stranded local scores missing from Supabase
+          try {
+            const allLocalNow = await db.scores
+              .filter(s => String(s.schoolId || s.school_id || '') === String(sid))
+              .toArray();
+            const stranded = findStrandedLocalScores(
+              allLocalNow,
+              rawScores,
+              schoolLearners,
+              remoteSubjects || [],
+              remoteClasses || []
+            );
+            if (stranded.length > 0) {
+              const idsToRequeue = stranded.filter(s => s.id !== undefined && s.synced !== false).map(s => s.id);
+              if (idsToRequeue.length > 0) {
+                await db.scores.where('id').anyOf(idsToRequeue).modify({ synced: false }).catch(() => null);
+              }
+              sweepUnsyncedScoresToOutbox(sid).then(() => drainOutbox()).catch(() => null);
+            }
+          } catch (_) {}
         }
       } catch (err) {
         console.error('[Reports] Cloud scores fetch failed:', err);
@@ -1485,7 +1605,7 @@ const Reports = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [user?.schoolId]);
+  }, [user?.schoolId, authRefreshTick]);
 
   const fallbackTermForScores = useMemo(
     () => normalizeTerm(schoolInfo?.currentTerm) || 'Term 1',
@@ -1504,8 +1624,8 @@ const Reports = () => {
       term: resolveScoreTerm(ls.term, fallbackTermForScores),
       academicYear: resolveScoreAcademicYear(ls.academicYear ?? ls.academic_year, fallbackYearForScores),
     }));
-    return mergeScoreRecords(normalizedLocals, cloudScores || [], learners || [], subjects || []);
-  }, [cloudScores, localScores, learners, subjects, fallbackTermForScores, fallbackYearForScores]);
+    return mergeScoreRecords(normalizedLocals, cloudScores || [], learners || [], subjects || [], classes || []);
+  }, [cloudScores, localScores, learners, subjects, classes, fallbackTermForScores, fallbackYearForScores]);
 
   // ── View state: 'config' | 'preview' ─────────────────────────────────────
   const [view, setView] = useState('config');
@@ -1532,11 +1652,20 @@ const Reports = () => {
   });
   const [isSaving, setIsSaving] = useState(false);
 
-  // Sync school settings (with offline fallback to db.academicYears or recorded score years — NEVER leaving academicYear empty)
+  // Sync school settings (align BOTH academicYear & selectedTerm with schoolInfo like MasterScoreViewer)
   useEffect(() => {
     if (schoolInfo) {
-      if (!queryYear && schoolInfo.currentAcademicYear) setAcademicYear(prev => prev || normalizeAcademicYear(schoolInfo.currentAcademicYear));
-      if (!queryTerm && schoolInfo.currentTerm)         setSelectedTerm(prev => prev || normalizeTerm(schoolInfo.currentTerm));
+      if (!periodInitializedRef.current) {
+        if (!queryYear && schoolInfo.currentAcademicYear) {
+          setAcademicYear(normalizeAcademicYear(schoolInfo.currentAcademicYear));
+        }
+        if (!queryTerm && schoolInfo.currentTerm) {
+          setSelectedTerm(normalizeTerm(schoolInfo.currentTerm));
+        }
+        if (schoolInfo.currentAcademicYear || schoolInfo.currentTerm) {
+          periodInitializedRef.current = true;
+        }
+      }
       setForm(f => ({
         ...f,
         vacationDate:   schoolInfo.vacationDate   || '',
@@ -1556,30 +1685,28 @@ const Reports = () => {
       setAcademicYear(normalizeAcademicYear(currentYrObj.name));
       return;
     }
-    const scoreYear = (scores || []).map(s => normalizeAcademicYear(s.academicYear)).filter(Boolean).sort().reverse()[0];
-    setAcademicYear(scoreYear || '2025/2026');
-  }, [academicYear, schoolInfo, academicYearsList, scores]);
+    const bestPeriod = selectBestDefaultPeriod(scores || [], '2025/2026', selectedTerm || 'Term 1');
+    setAcademicYear(bestPeriod.academicYear || '2025/2026');
+  }, [academicYear, schoolInfo, academicYearsList, scores, selectedTerm]);
 
-  // Auto-align once to the most recent scored period if the initial default period has 0 scores across the school
+  // Auto-align once (after cloud load finishes) if the default period has 0 marked scores
   useEffect(() => {
-    if (autoAlignedPeriodRef.current || !scores || scores.length === 0 || !academicYear || !selectedTerm) return;
-    const hasInSelected = scores.some(s => yearsMatch(s.academicYear, academicYear) && termsMatch(s.term, selectedTerm));
+    if (cloudScoresLoading || autoAlignedPeriodRef.current || !scores || scores.length === 0 || !academicYear || !selectedTerm) return;
+    const markedScores = scores.filter(scoreRecordHasMarks);
+    if (markedScores.length === 0) return;
+
+    const hasInSelected = markedScores.some(s => yearsMatch(s.academicYear, academicYear) && termsMatch(s.term, selectedTerm));
     if (hasInSelected) {
       autoAlignedPeriodRef.current = true;
       return;
     }
-    const sorted = [...scores].sort((a, b) => {
-      const ya = String(a.academicYear || '');
-      const yb = String(b.academicYear || '');
-      if (ya !== yb) return yb.localeCompare(ya);
-      return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
-    });
-    if (sorted[0]?.academicYear && sorted[0]?.term) {
+    const bestPeriod = selectBestDefaultPeriod(markedScores, academicYear, selectedTerm);
+    if (bestPeriod?.academicYear && bestPeriod?.term && bestPeriod.count > 0) {
       autoAlignedPeriodRef.current = true;
-      setAcademicYear(sorted[0].academicYear);
-      setSelectedTerm(sorted[0].term);
+      setAcademicYear(bestPeriod.academicYear);
+      setSelectedTerm(bestPeriod.term);
     }
-  }, [scores, academicYear, selectedTerm]);
+  }, [scores, cloudScoresLoading, academicYear, selectedTerm]);
 
   const availableAcademicYears = useMemo(() => {
     const set = new Set(['2026/2027', '2025/2026', '2024/2025']);
@@ -1599,6 +1726,7 @@ const Reports = () => {
           supabase.from('report_summaries').select('*').eq('school_id', user.schoolId)
         );
         if (data && !error) {
+          setCloudSummaries(data);
           for (const s of data) {
             const existing = await db.reportSummaries.where('supabaseId').equals(s.id).first()
               || await db.reportSummaries
@@ -1630,7 +1758,7 @@ const Reports = () => {
         }
       } catch (err) { console.error('Cloud sync error:', err); }
     })();
-  }, [user]);
+  }, [user, authRefreshTick]);
 
   // NOTE: Cloud score syncing into Dexie is now handled by the main cloudScores
   // useEffect above (which also merges into local Dexie). This avoids duplicate
@@ -1732,9 +1860,9 @@ const Reports = () => {
 
   // Grading scale
   const gradingScale = useMemo(() => {
-    if (globalSettings?.gradingScale?.length > 0) return globalSettings.gradingScale;
+    if (effectiveSettings?.gradingScale?.length > 0) return effectiveSettings.gradingScale;
     return DEFAULT_GRADING_SCALE;
-  }, [globalSettings]);
+  }, [effectiveSettings]);
 
   // Advised classes (deduplicated by normalized name while preserving sibling aliasIds)
   const advisedClasses = useMemo(() => {
@@ -1768,8 +1896,8 @@ const Reports = () => {
   );
 
   const canonicalLearnerMap = useMemo(
-    () => buildLearnerCanonicalMap(learners || []),
-    [learners]
+    () => buildLearnerCanonicalMap(learners || [], classes || []),
+    [learners, classes]
   );
 
   const canonicalSubjectMap = useMemo(
@@ -1819,8 +1947,7 @@ const Reports = () => {
       });
     }
 
-    const seenCanon = new Set();
-    const matched = [];
+    const candidatePool = [];
 
     for (const l of learners) {
       const activeInClass = l.currentClassId !== undefined && l.currentClassId !== null &&
@@ -1833,14 +1960,14 @@ const Reports = () => {
         (l.supabaseId && historicalCanonicalIds.has(String(l.supabaseId))) ||
         (Array.isArray(l.aliasSupabaseIds) && l.aliasSupabaseIds.some(a => historicalCanonicalIds.has(String(a))));
 
-      if ((activeInClass || hasHistorical) && !seenCanon.has(canon)) {
-        seenCanon.add(canon);
-        matched.push(l);
+      if (activeInClass || hasHistorical) {
+        candidatePool.push(l);
       }
     }
 
+    const matched = dedupeLearnersByCanonical(candidatePool, classes || [], siblingClassIds, canonicalLearnerMap);
     return matched.sort((a, b) => (a.fullName || '').localeCompare(b.fullName || ''));
-  }, [learners, selectedClass, siblingClassIds, canonicalLearnerMap, reportSummaries, scores, academicYear, selectedTerm, fallbackTermForScores, fallbackYearForScores]);
+  }, [learners, classes, selectedClass, siblingClassIds, canonicalLearnerMap, reportSummaries, scores, academicYear, selectedTerm, fallbackTermForScores, fallbackYearForScores]);
 
   // Helper: collects all scores belonging to a learner in the selected term & academic year,
   // deduplicated by canonical subject (matching across duplicate subject IDs, learner alias UUIDs, and classId drift).
@@ -1899,11 +2026,182 @@ const Reports = () => {
     return all;
   }, [classLearners, scores, getLearnerScoresForTerm]);
 
+  // Detect if the selected class has marked scores in another term/year when the selected period has none
+  const otherScoredPeriodForClass = useMemo(() => {
+    if (!selectedClass || !scores || !scores.length || !academicYear || !selectedTerm) return null;
+    if (classTermScores.some(scoreRecordHasMarks)) return null;
+
+    const candidates = scores.filter(s => {
+      if (!scoreRecordHasMarks(s)) return false;
+      const sCls = s.classId ?? s.class_id;
+      const inSiblingClass = sCls !== undefined && sCls !== null && siblingClassIds.has(String(sCls));
+      const inClassLearners = classLearners.some(l => scoreMatchesLearner(s, l, canonicalLearnerMap));
+      return inSiblingClass || inClassLearners;
+    });
+    if (!candidates.length) return null;
+
+    const counts = new Map();
+    for (const s of candidates) {
+      const y = resolveScoreAcademicYear(s.academicYear ?? s.academic_year, fallbackYearForScores);
+      const t = resolveScoreTerm(s.term, fallbackTermForScores);
+      if (yearsMatch(y, academicYear) && termsMatch(t, selectedTerm)) continue;
+      const k = `${y}|${t}`;
+      const prev = counts.get(k) || { year: y, term: t, count: 0 };
+      prev.count += 1;
+      counts.set(k, prev);
+    }
+    const sorted = Array.from(counts.values()).sort((a, b) => b.year.localeCompare(a.year) || b.count - a.count);
+    return sorted[0] || null;
+  }, [selectedClass, scores, academicYear, selectedTerm, classTermScores, siblingClassIds, classLearners, canonicalLearnerMap, fallbackYearForScores, fallbackTermForScores]);
+
   // Effective subjects for class: union of linked classSubjects (across sibling class IDs) AND any subject with recorded marks
   const classSubjectList = useMemo(() => {
     if (!selectedClass) return [];
     return resolveEffectiveSubjectList(classSubjects || [], subjects || [], selectedClass, classTermScores, classes || []);
   }, [classSubjects, subjects, selectedClass, classTermScores, classes]);
+
+  // Detect split-period subject scores: when SOME subjects for this class have marks in the current (academicYear, selectedTerm)
+  // while OTHER subject(s) have 0 marks in the current period yet have recorded marks for this class in another period!
+  const splitPeriodSubjectsInfo = useMemo(() => {
+    if (!selectedClass || !scores || !scores.length || !academicYear || !selectedTerm || !classLearners.length) return null;
+    if (!classTermScores.some(scoreRecordHasMarks)) return null; // Handled by otherScoredPeriodForClass
+
+    const scoredCanonSubjInCurrent = new Set();
+    for (const sc of classTermScores) {
+      if (!scoreRecordHasMarks(sc)) continue;
+      const rawSub = String(sc.subjectId ?? sc.subject_id ?? '');
+      const numSub = !Number.isNaN(Number(rawSub)) ? String(Number(rawSub)) : rawSub;
+      const cSub = canonicalSubjectMap.get(rawSub) || canonicalSubjectMap.get(numSub) || numSub;
+      if (cSub) scoredCanonSubjInCurrent.add(cSub);
+    }
+
+    const subjNameByCanon = new Map();
+    for (const s of subjects || []) {
+      if (!s) continue;
+      const cKey = canonicalSubjectMap.get(String(s.id)) || (s.supabaseId ? canonicalSubjectMap.get(String(s.supabaseId)) : '');
+      if (cKey && s.name && !subjNameByCanon.has(cKey)) {
+        subjNameByCanon.set(cKey, s.name);
+      }
+    }
+
+    const periodBuckets = new Map();
+    for (const sc of scores) {
+      if (!scoreRecordHasMarks(sc)) continue;
+      const y = resolveScoreAcademicYear(sc.academicYear ?? sc.academic_year, fallbackYearForScores);
+      const t = resolveScoreTerm(sc.term, fallbackTermForScores);
+      if (yearsMatch(y, academicYear) && termsMatch(t, selectedTerm)) continue;
+
+      const sCls = sc.classId ?? sc.class_id;
+      const inSiblingClass = sCls !== undefined && sCls !== null && siblingClassIds.has(String(sCls));
+      const inClassLearners = classLearners.some(l => scoreMatchesLearner(sc, l, canonicalLearnerMap));
+      if (!inSiblingClass && !inClassLearners) continue;
+
+      const rawSub = String(sc.subjectId ?? sc.subject_id ?? '');
+      const numSub = !Number.isNaN(Number(rawSub)) ? String(Number(rawSub)) : rawSub;
+      const cSub = canonicalSubjectMap.get(rawSub) || canonicalSubjectMap.get(numSub) || numSub;
+      if (!cSub || scoredCanonSubjInCurrent.has(cSub)) continue;
+
+      const pKey = `${y}|${t}`;
+      if (!periodBuckets.has(pKey)) {
+        periodBuckets.set(pKey, { year: y, term: t, subjKeys: new Set(), rows: [] });
+      }
+      const bucket = periodBuckets.get(pKey);
+      bucket.subjKeys.add(cSub);
+      bucket.rows.push(sc);
+    }
+
+    if (periodBuckets.size === 0) return null;
+    const best = Array.from(periodBuckets.values()).sort((a, b) => b.rows.length - a.rows.length)[0];
+    if (!best) return null;
+
+    const subjectNames = Array.from(best.subjKeys).map(k => subjNameByCanon.get(k) || k.replace(/^subj:/, ''));
+    return {
+      year: best.year,
+      term: best.term,
+      count: best.rows.length,
+      subjectNames,
+      rows: best.rows
+    };
+  }, [selectedClass, scores, academicYear, selectedTerm, classLearners, classTermScores, canonicalSubjectMap, canonicalLearnerMap, siblingClassIds, subjects, fallbackYearForScores, fallbackTermForScores]);
+
+  const [isAligningSplitScores, setIsAligningSplitScores] = useState(false);
+
+  // Safely copies missing subject scores from a split period into the currently selected (academicYear, selectedTerm)
+  // without deleting the original rows or overwriting any score already recorded in the current period.
+  const handleCopySplitPeriodScores = async () => {
+    if (!splitPeriodSubjectsInfo || !schoolId || !academicYear || !selectedTerm) return;
+    const subjSummary = splitPeriodSubjectsInfo.subjectNames.slice(0, 4).join(', ') +
+      (splitPeriodSubjectsInfo.subjectNames.length > 4 ? ` (+${splitPeriodSubjectsInfo.subjectNames.length - 4} more)` : '');
+    const confirmed = window.confirm(
+      `Copy ${splitPeriodSubjectsInfo.count} recorded score(s) for [${subjSummary}] from ${splitPeriodSubjectsInfo.term} (${splitPeriodSubjectsInfo.year}) into ${selectedTerm} (${academicYear})?\n\nExisting scores in both periods will be preserved without data loss.`
+    );
+    if (!confirmed) return;
+
+    setIsAligningSplitScores(true);
+    try {
+      const targetTerm = normalizeTerm(selectedTerm);
+      const targetYear = normalizeAcademicYear(academicYear);
+      const existingKeysInTarget = new Set();
+      for (const sc of classTermScores) {
+        if (!scoreRecordHasMarks(sc)) continue;
+        const rawLid = String(sc.learnerId ?? sc.learner_id ?? '').trim();
+        const cLid = canonicalLearnerMap.get(rawLid) || rawLid;
+        const rawSub = String(sc.subjectId ?? sc.subject_id ?? '');
+        const cSub = canonicalSubjectMap.get(rawSub) || rawSub;
+        existingKeysInTarget.add(`${cLid}|${cSub}`);
+      }
+
+      let copiedCount = 0;
+      const nowIso = new Date().toISOString();
+      for (const src of splitPeriodSubjectsInfo.rows) {
+        const matchedLearner = classLearners.find(l => scoreMatchesLearner(src, l, canonicalLearnerMap));
+        const targetLearnerId = matchedLearner
+          ? (matchedLearner.supabaseId || matchedLearner.id)
+          : (src.learnerId ?? src.learner_id);
+        const rawLid = String(targetLearnerId ?? '').trim();
+        if (!rawLid) continue;
+        const cLid = canonicalLearnerMap.get(rawLid) || rawLid;
+        const rawSub = String(src.subjectId ?? src.subject_id ?? '');
+        const cSub = canonicalSubjectMap.get(rawSub) || rawSub;
+        const dedupePair = `${cLid}|${cSub}`;
+        if (existingKeysInTarget.has(dedupePair)) continue;
+        existingKeysInTarget.add(dedupePair);
+
+        await db.scores.add({
+          schoolId,
+          learnerId: targetLearnerId,
+          classId: Number(selectedClass) || src.classId || src.class_id,
+          subjectId: src.subjectId ?? src.subject_id,
+          caScores: normalizeCaScores(src.caScores ?? src.ca_scores),
+          examScore: src.examScore ?? src.exam_score ?? '',
+          classScore: src.classScore ?? src.class_score ?? 0,
+          totalScore: src.totalScore ?? src.total_score ?? 0,
+          grade: src.grade || '',
+          remark: src.remark || '',
+          isSubmitted: Boolean(src.isSubmitted ?? src.is_submitted),
+          termId: null,
+          term: targetTerm,
+          academicYear: targetYear,
+          updatedAt: nowIso,
+          synced: false
+        });
+        copiedCount += 1;
+      }
+
+      if (copiedCount > 0) {
+        await sweepUnsyncedScoresToOutbox(schoolId);
+        if (navigator.onLine) {
+          drainOutbox();
+        }
+        alert(`Aligned ${copiedCount} score record(s) into ${targetTerm} (${targetYear}). They are now visible on all report cards.`);
+      }
+    } catch (err) {
+      console.error('[Reports] Split-period score alignment error:', err);
+      alert('Could not copy split-period scores: ' + (err.message || err));
+    } finally {
+      setIsAligningSplitScores(false);
+    }
+  };
 
   // Per-learner averages
   const learnerAverages = useMemo(() => {
@@ -1914,13 +2212,13 @@ const Reports = () => {
       const ls = getLearnerScoresForTerm(l);
       if (!ls.length) { map[l.id] = null; return; }
       const totals = ls
-        .map(rec => resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers).total)
+        .map(rec => resolveScoreCardNumbers(rec, effectiveSettings, gradingScale, gradingHelpers).total)
         .filter(t => t !== null && t !== undefined && !Number.isNaN(Number(t)));
       if (!totals.length) { map[l.id] = null; return; }
       map[l.id] = parseFloat((totals.reduce((a, t) => a + Number(t), 0) / totals.length).toFixed(2));
     });
     return map;
-  }, [classLearners, scores, getLearnerScoresForTerm, globalSettings, gradingScale]);
+  }, [classLearners, scores, getLearnerScoresForTerm, effectiveSettings, gradingScale]);
 
   const learnerRankings = useMemo(() => {
     const valid = Object.entries(learnerAverages).filter(([, v]) => v !== null).sort(([, a], [, b]) => b - a);
@@ -1934,7 +2232,7 @@ const Reports = () => {
   // Learners to show in preview (all or individual)
   const previewLearners = useMemo(() => {
     if (generateMode === 'individual') {
-      const found = classLearners.find(l => l.id === Number(selectedIndividualId));
+      const found = classLearners.find(l => String(l.id) === String(selectedIndividualId));
       return found ? [found] : [];
     }
     if (excludePortalAccess) {
@@ -2000,17 +2298,25 @@ const Reports = () => {
     return filteredSubjects.map(subj => {
       const subjIdSet = new Set([
         String(subj.id),
+        ...(subj.supabaseId ? [String(subj.supabaseId)] : []),
         ...(Array.isArray(subj.aliasIds) ? subj.aliasIds.map(String) : []),
         ...Array.from(getSiblingSubjectIds(subjects || [], subj.id))
       ]);
-      const rec = ls.find(s => subjIdSet.has(String(s.subjectId ?? s.subject_id ?? '')));
-      const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers);
+      const targetCanon = canonicalSubjectMap.get(String(subj.id)) ||
+        (subj.name ? `subj:${String(subj.name).trim().toLowerCase().replace(/\s+/g, ' ')}` : '');
+      const rec = ls.find(s => {
+        const sSub = String(s.subjectId ?? s.subject_id ?? '');
+        if (subjIdSet.has(sSub)) return true;
+        const sCanon = canonicalSubjectMap.get(sSub) || (!Number.isNaN(Number(sSub)) ? canonicalSubjectMap.get(String(Number(sSub))) : '');
+        return Boolean(targetCanon && sCanon && targetCanon === sCanon);
+      });
+      const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, effectiveSettings, gradingScale, gradingHelpers);
       return {
         subjectName: formatSubjectNameForLearner(subj.name, activeLearner),
         ca, exam, total, grade, remark
       };
     });
-  }, [activeLearnerId, activeLearner, classSubjectList, scores, subjects, getLearnerScoresForTerm, gradingScale, globalSettings]);
+  }, [activeLearnerId, activeLearner, classSubjectList, scores, subjects, canonicalSubjectMap, getLearnerScoresForTerm, gradingScale, effectiveSettings]);
 
   // Can preview
   const canPreview = selectedClass && academicYear && selectedTerm && (generateMode === 'all' || selectedIndividualId);
@@ -2563,11 +2869,19 @@ const Reports = () => {
       return filteredSubjects.map(subj => {
         const subjIdSet = new Set([
           String(subj.id),
+          ...(subj.supabaseId ? [String(subj.supabaseId)] : []),
           ...(Array.isArray(subj.aliasIds) ? subj.aliasIds.map(String) : []),
           ...Array.from(getSiblingSubjectIds(subjects || [], subj.id))
         ]);
-        const rec = ls.find(s => subjIdSet.has(String(s.subjectId ?? s.subject_id ?? '')));
-        const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, globalSettings, gradingScale, gradingHelpers);
+        const targetCanon = canonicalSubjectMap.get(String(subj.id)) ||
+          (subj.name ? `subj:${String(subj.name).trim().toLowerCase().replace(/\s+/g, ' ')}` : '');
+        const rec = ls.find(s => {
+          const sSub = String(s.subjectId ?? s.subject_id ?? '');
+          if (subjIdSet.has(sSub)) return true;
+          const sCanon = canonicalSubjectMap.get(sSub) || (!Number.isNaN(Number(sSub)) ? canonicalSubjectMap.get(String(Number(sSub))) : '');
+          return Boolean(targetCanon && sCanon && targetCanon === sCanon);
+        });
+        const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, effectiveSettings, gradingScale, gradingHelpers);
         return {
           subjectName: formatSubjectNameForLearner(subj.name, learner),
           ca, exam, total, grade, remark
@@ -2575,7 +2889,7 @@ const Reports = () => {
       });
     })();
 
-    const beceResult = calculateBest6Aggregate(grades, globalSettings);
+    const beceResult = calculateBest6Aggregate(grades, effectiveSettings);
 
     // Use form values only for the actively-selected learner; else use saved summary
     const conduct   = isActive ? (form.conduct           || summary?.conduct           || '—') : (summary?.conduct           || '—');
@@ -3056,7 +3370,15 @@ const Reports = () => {
                   {/* TERM */}
                   <div className="rc-filter-field">
                     <span className="rc-filter-label">Term</span>
-                    <select className="form-input" value={selectedTerm} onChange={e => setSelectedTerm(e.target.value)}>
+                    <select
+                      className="form-input"
+                      value={selectedTerm}
+                      onChange={e => {
+                        periodInitializedRef.current = true;
+                        autoAlignedPeriodRef.current = true;
+                        setSelectedTerm(e.target.value);
+                      }}
+                    >
                       <option value="Term 1">Term 1</option>
                       <option value="Term 2">Term 2</option>
                       <option value="Term 3">Term 3</option>
@@ -3069,7 +3391,11 @@ const Reports = () => {
                     <select
                       className="form-input"
                       value={academicYear}
-                      onChange={e => setAcademicYear(e.target.value)}
+                      onChange={e => {
+                        periodInitializedRef.current = true;
+                        autoAlignedPeriodRef.current = true;
+                        setAcademicYear(e.target.value);
+                      }}
                     >
                       {availableAcademicYears.map(yr => (
                         <option key={yr} value={yr}>{yr}</option>
@@ -3130,6 +3456,116 @@ const Reports = () => {
                   </div>
                 )}
 
+                {otherScoredPeriodForClass && (
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '0.75rem',
+                    marginTop: '1rem',
+                    padding: '0.85rem 1rem',
+                    borderRadius: '12px',
+                    background: '#fffbeb',
+                    border: '1px solid #fcd34d',
+                    color: '#92400e',
+                    fontSize: '0.82rem',
+                    fontWeight: 600
+                  }}>
+                    <span>
+                      <i className="fas fa-info-circle" style={{ marginRight: '8px', color: '#d97706' }} />
+                      No scores recorded in <strong>{selectedTerm} ({academicYear})</strong> for this class, but <strong>{otherScoredPeriodForClass.count}</strong> score(s) exist in <strong>{otherScoredPeriodForClass.term} ({otherScoredPeriodForClass.year})</strong>.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        periodInitializedRef.current = true;
+                        autoAlignedPeriodRef.current = true;
+                        setAcademicYear(otherScoredPeriodForClass.year);
+                        setSelectedTerm(otherScoredPeriodForClass.term);
+                      }}
+                      style={{
+                        padding: '0.45rem 0.9rem',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: '#d97706',
+                        color: 'white',
+                        fontWeight: 700,
+                        fontSize: '0.78rem',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      Switch to {otherScoredPeriodForClass.term} ({otherScoredPeriodForClass.year})
+                    </button>
+                  </div>
+                )}
+
+                {splitPeriodSubjectsInfo && (
+                  <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '0.75rem',
+                    marginTop: '1rem',
+                    padding: '0.85rem 1rem',
+                    borderRadius: '12px',
+                    background: '#eff6ff',
+                    border: '1px solid #93c5fd',
+                    color: '#1e3a8a',
+                    fontSize: '0.82rem',
+                    fontWeight: 600
+                  }}>
+                    <span>
+                      <i className="fas fa-code-branch" style={{ marginRight: '8px', color: '#2563eb' }} />
+                      Found <strong>{splitPeriodSubjectsInfo.count}</strong> recorded score(s) for <strong>{splitPeriodSubjectsInfo.subjectNames.join(', ')}</strong> under <strong>{splitPeriodSubjectsInfo.term} ({splitPeriodSubjectsInfo.year})</strong> that are missing in <strong>{selectedTerm} ({academicYear})</strong>.
+                    </span>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={handleCopySplitPeriodScores}
+                        disabled={isAligningSplitScores}
+                        style={{
+                          padding: '0.45rem 0.9rem',
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: '#2563eb',
+                          color: 'white',
+                          fontWeight: 700,
+                          fontSize: '0.78rem',
+                          cursor: isAligningSplitScores ? 'wait' : 'pointer',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {isAligningSplitScores ? 'Aligning...' : `Align Missing Subjects into ${selectedTerm} (${academicYear})`}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          periodInitializedRef.current = true;
+                          autoAlignedPeriodRef.current = true;
+                          setAcademicYear(splitPeriodSubjectsInfo.year);
+                          setSelectedTerm(splitPeriodSubjectsInfo.term);
+                        }}
+                        style={{
+                          padding: '0.45rem 0.9rem',
+                          borderRadius: '8px',
+                          border: '1px solid #93c5fd',
+                          background: 'white',
+                          color: '#1d4ed8',
+                          fontWeight: 700,
+                          fontSize: '0.78rem',
+                          cursor: 'pointer',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        View {splitPeriodSubjectsInfo.term} ({splitPeriodSubjectsInfo.year})
+                      </button>
+                    </div>
+                  </div>
+                )}
+
                 {/* Action buttons */}
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', marginTop: '1.5rem' }}>
                   {/* Preview button */}
@@ -3181,7 +3617,15 @@ const Reports = () => {
                     {/* TERM */}
                     <div className="rc-filter-field">
                       <span className="rc-filter-label">Term</span>
-                      <select className="form-input" value={selectedTerm} onChange={e => setSelectedTerm(e.target.value)}>
+                      <select
+                        className="form-input"
+                        value={selectedTerm}
+                        onChange={e => {
+                          periodInitializedRef.current = true;
+                          autoAlignedPeriodRef.current = true;
+                          setSelectedTerm(e.target.value);
+                        }}
+                      >
                         <option value="Term 1">Term 1</option>
                         <option value="Term 2">Term 2</option>
                         <option value="Term 3">Term 3</option>
@@ -3194,7 +3638,11 @@ const Reports = () => {
                       <select
                         className="form-input"
                         value={academicYear}
-                        onChange={e => setAcademicYear(e.target.value)}
+                        onChange={e => {
+                          periodInitializedRef.current = true;
+                          autoAlignedPeriodRef.current = true;
+                          setAcademicYear(e.target.value);
+                        }}
                       >
                         {availableAcademicYears.map(yr => (
                           <option key={yr} value={yr}>{yr}</option>
@@ -3236,7 +3684,7 @@ const Reports = () => {
                         if (!hasScore) missingScoresCount++;
 
                         const summary = summariesInClass.find(s =>
-                          (s.learnerId === l.id || s.learnerId === String(l.id) || (l.supabaseId && s.learnerId === l.supabaseId))
+                          scoreMatchesLearner(s, l, canonicalLearnerMap)
                         );
                         if (!summary || !summary.teacherRemark || summary.teacherRemark === '—' || summary.teacherRemark.trim() === '') {
                           missingTeacherRemarksCount++;
@@ -3360,7 +3808,7 @@ const Reports = () => {
                                 <tbody>
                                   {classLearners.map(l => {
                                     const summary = summariesInClass.find(s =>
-                                      (s.learnerId === l.id || s.learnerId === String(l.id) || (l.supabaseId && s.learnerId === l.supabaseId))
+                                      scoreMatchesLearner(s, l, canonicalLearnerMap)
                                     );
                                     const isReleased = summary && (summary.isReleased || summary.is_released);
 
@@ -3701,6 +4149,83 @@ const Reports = () => {
               </div>
             </div>
 
+            {/* Period / Split-Subject Alert Banner on Preview Screen (.no-print) */}
+            {(otherScoredPeriodForClass || splitPeriodSubjectsInfo) && (
+              <div className="no-print" style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                flexWrap: 'wrap',
+                gap: '0.75rem',
+                marginBottom: '1.25rem',
+                padding: '0.85rem 1rem',
+                borderRadius: '12px',
+                background: otherScoredPeriodForClass ? '#fffbeb' : '#eff6ff',
+                border: `1px solid ${otherScoredPeriodForClass ? '#fcd34d' : '#93c5fd'}`,
+                color: otherScoredPeriodForClass ? '#92400e' : '#1e3a8a',
+                fontSize: '0.82rem',
+                fontWeight: 600
+              }}>
+                {otherScoredPeriodForClass ? (
+                  <>
+                    <span>
+                      <i className="fas fa-info-circle" style={{ marginRight: '8px', color: '#d97706' }} />
+                      No scores recorded in <strong>{selectedTerm} ({academicYear})</strong> for this class, but <strong>{otherScoredPeriodForClass.count}</strong> score(s) exist in <strong>{otherScoredPeriodForClass.term} ({otherScoredPeriodForClass.year})</strong>.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        periodInitializedRef.current = true;
+                        autoAlignedPeriodRef.current = true;
+                        setAcademicYear(otherScoredPeriodForClass.year);
+                        setSelectedTerm(otherScoredPeriodForClass.term);
+                      }}
+                      style={{
+                        padding: '0.45rem 0.9rem',
+                        borderRadius: '8px',
+                        border: 'none',
+                        background: '#d97706',
+                        color: 'white',
+                        fontWeight: 700,
+                        fontSize: '0.78rem',
+                        cursor: 'pointer',
+                        whiteSpace: 'nowrap'
+                      }}
+                    >
+                      Switch to {otherScoredPeriodForClass.term} ({otherScoredPeriodForClass.year})
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span>
+                      <i className="fas fa-code-branch" style={{ marginRight: '8px', color: '#2563eb' }} />
+                      Found <strong>{splitPeriodSubjectsInfo.count}</strong> score(s) for <strong>{splitPeriodSubjectsInfo.subjectNames.join(', ')}</strong> under <strong>{splitPeriodSubjectsInfo.term} ({splitPeriodSubjectsInfo.year})</strong> that are missing in <strong>{selectedTerm} ({academicYear})</strong>.
+                    </span>
+                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                      <button
+                        type="button"
+                        onClick={handleCopySplitPeriodScores}
+                        disabled={isAligningSplitScores}
+                        style={{
+                          padding: '0.45rem 0.9rem',
+                          borderRadius: '8px',
+                          border: 'none',
+                          background: '#2563eb',
+                          color: 'white',
+                          fontWeight: 700,
+                          fontSize: '0.78rem',
+                          cursor: isAligningSplitScores ? 'wait' : 'pointer',
+                          whiteSpace: 'nowrap'
+                        }}
+                      >
+                        {isAligningSplitScores ? 'Aligning...' : `Align Missing Subjects into ${selectedTerm} (${academicYear})`}
+                      </button>
+                    </div>
+                  </>
+                )}
+              </div>
+            )}
+
             {/* ── ALL LEARNERS: stack every card vertically ── */}
             {generateMode === 'all' && (
               <div className="rc-all-learners-container" style={{ display: 'flex', flexDirection: 'column', gap: '2.5rem' }}>
@@ -3711,9 +4236,9 @@ const Reports = () => {
                 )}
                 {previewLearners.map((l, idx) => {
                   const lSummary = reportSummaries?.find(s =>
-                    (s.learnerId === l.id || s.learnerId === String(l.id) || (l.supabaseId && s.learnerId === l.supabaseId)) &&
-                    s.academicYear === academicYear &&
-                    s.term === selectedTerm
+                    scoreMatchesLearner(s, l, canonicalLearnerMap) &&
+                    yearsMatch(s.academicYear, academicYear) &&
+                    termsMatch(s.term, selectedTerm)
                   );
                   const hasRemarks = lSummary && (
                     (lSummary.teacherRemark && lSummary.teacherRemark !== '—' && lSummary.teacherRemark.trim() !== '') ||
@@ -3922,10 +4447,12 @@ const Reports = () => {
         selectedClassId={selectedClass}
         selectedTerm={selectedTerm}
         selectedAcademicYear={academicYear}
-        learners={classLearners && classLearners.length > 0 ? classLearners : (learners || [])}
+        learners={learners || []}
         subjects={subjects || []}
         classSubjects={classSubjects || []}
         scores={scores || []}
+        settings={effectiveSettings}
+        gradingScale={gradingScale}
       />
 
       {/* ── WRITE / EDIT REPORT MODAL ────────────────────────────────────── */}
@@ -3934,9 +4461,9 @@ const Reports = () => {
         onClose={() => setModalLearner(null)}
         learner={modalLearner}
         summary={modalLearner ? reportSummaries?.find(s =>
-          (s.learnerId === modalLearner.id || s.learnerId === String(modalLearner.id) || (modalLearner.supabaseId && s.learnerId === modalLearner.supabaseId)) &&
-          s.academicYear === academicYear &&
-          s.term === selectedTerm
+          scoreMatchesLearner(s, modalLearner, canonicalLearnerMap) &&
+          yearsMatch(s.academicYear, academicYear) &&
+          termsMatch(s.term, selectedTerm)
         ) : null}
         classId={selectedClass}
         className={selectedClassInfo?.name}

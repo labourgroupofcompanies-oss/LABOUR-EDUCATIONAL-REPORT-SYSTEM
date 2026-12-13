@@ -4,6 +4,7 @@ import authService from '../services/authService';
 import { supabase } from '../lib/supabase';
 import { ensureAuth } from '../lib/authUtils';
 import { db } from '../lib/db';
+import { isAdminRole } from '../utils/scoreKeyUtils';
 
 const AuthContext = createContext();
 
@@ -97,6 +98,21 @@ export const AuthProvider = ({ children }) => {
       ...extraMeta
     };
     authService.saveSession(impersonatedUser);
+
+    // Ensure JWT school_id claim is updated before setting impersonated user so immediate
+    // page mounts (e.g. /reports, /all-scores) do not hit RLS empty responses.
+    if (navigator.onLine) {
+      try {
+        await Promise.race([
+          (async () => {
+            await supabase.auth.updateUser({ data: { school_id: String(targetSchoolId) } });
+            await supabase.auth.refreshSession();
+          })(),
+          new Promise(resolve => setTimeout(resolve, 2500))
+        ]);
+      } catch (_) {}
+    }
+
     setUser(impersonatedUser);
 
     // Audit log remote intervention session start
@@ -230,10 +246,10 @@ export const ProtectedRoute = ({ children, role }) => {
   }
 
   if (role) {
-    const isHeadteacherRole = ['super_admin', 'headteacher', 'head_teacher', 'admin', 'school_admin'].includes(user.role);
+    const isHeadteacherRole = isAdminRole(user);
     if (role === 'super_admin' && !isHeadteacherRole) {
       return <Navigate to="/" />;
-    } else if (role !== 'super_admin' && user.role !== role) {
+    } else if (role !== 'super_admin' && String(user.role || '').toLowerCase() !== String(role).toLowerCase()) {
       return <Navigate to="/" />;
     }
   }

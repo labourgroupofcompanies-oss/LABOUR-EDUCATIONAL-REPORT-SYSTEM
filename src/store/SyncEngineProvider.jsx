@@ -70,19 +70,33 @@ export const SyncEngineProvider = ({ children }) => {
             .modify({ status: 'pending' });
         }
 
-        // Auto-purge stuck outbox items that previously failed with 403 Forbidden / RLS violation
+        // Handle outbox items that previously failed with 403 Forbidden / RLS violation:
+        // NEVER delete same-school report_scores or report_summaries (403 often occurs transiently
+        // before JWT school_id refreshes); instead reset them to pending so they upload cleanly.
         const forbiddenItems = await db.outbox
-          .filter(o => 
-            o.status === 'failed' && 
-            (String(o.errorMessage || '').includes('403') || 
+          .filter(o =>
+            o.status === 'failed' &&
+            (String(o.errorMessage || '').includes('403') ||
              String(o.errorMessage || '').toLowerCase().includes('forbidden') ||
              String(o.errorMessage || '').toLowerCase().includes('row-level security'))
           )
           .toArray();
         if (forbiddenItems.length > 0) {
-          console.log(`[SyncEngineProvider] Purging ${forbiddenItems.length} outbox item(s) that failed with 403 Forbidden / RLS boundary violation...`);
           for (const item of forbiddenItems) {
-            await db.outbox.delete(item.id);
+            const isProtectedScoreTable = item.table === 'report_scores' || item.table === 'report_summaries';
+            const isForeignSchool = Boolean(item.schoolId && user?.schoolId && String(item.schoolId) !== String(user.schoolId));
+            if (isProtectedScoreTable && !isForeignSchool) {
+              console.log(`[SyncEngineProvider] Re-queueing protected ${item.table} outbox item #${item.id} after transient 403/RLS error...`);
+              await db.outbox.update(item.id, {
+                status: 'pending',
+                retryCount: 0,
+                errorMessage: null,
+                nextAttemptAt: null
+              });
+            } else {
+              console.log(`[SyncEngineProvider] Purging non-score or cross-tenant 403 outbox item #${item.id} (${item.table})...`);
+              await db.outbox.delete(item.id);
+            }
           }
         }
 

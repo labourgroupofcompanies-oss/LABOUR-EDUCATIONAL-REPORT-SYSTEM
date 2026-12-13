@@ -46,13 +46,6 @@ export default defineConfig({
     VitePWA({
       registerType: 'prompt',
       includeAssets: [
-        'logo.png',
-        'favicon.png',
-        'app-icon.png',
-        'pwa-192x192.png',
-        'pwa-512x512.png',
-        'apple-touch-icon.png',
-        'offline.html',
         'sw-custom.js',
         'push-sw.js'
       ],
@@ -89,8 +82,9 @@ export default defineConfig({
       workbox: {
         maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
         globPatterns: ['**/*.{js,css,html,ico,png,jpg,jpeg,svg,mp4,webm,woff,woff2}'],
-        globIgnores: ['**/version.json', '**/sw-custom.js', '**/push-sw.js'],
+        globIgnores: ['**/version.json', '**/sw-custom.js', '**/push-sw.js', '**/200.html'],
         navigateFallback: '/index.html',
+        navigateFallbackDenylist: [/^\/api\//, /^\/version\.json/],
         cleanupOutdatedCaches: true,
         importScripts: ['/sw-custom.js', '/push-sw.js'],
         runtimeCaching: [

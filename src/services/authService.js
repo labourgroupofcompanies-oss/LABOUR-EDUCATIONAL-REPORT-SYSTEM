@@ -331,6 +331,7 @@ export const authService = {
   saveSession(profile) {
     localStorage.setItem('labour_edu_session', JSON.stringify({
       id: profile.id,
+      schoolId: profile.schoolId || profile.school_id || null,
       timestamp: Date.now()
     }));
   },
@@ -390,6 +391,7 @@ export const authService = {
               regNumber: rl.reg_number,
               fullName: rl.full_name,
               gender: rl.gender,
+              ghanaianLanguage: rl.ghanaian_language || local?.ghanaianLanguage || 'twi',
               currentClassId: rl.class_id,
               photo: photoBlobCache,    // Binary Blob for offline display
               photoUrl: rl.photo_url,  // Remote URL for reference
@@ -399,8 +401,10 @@ export const authService = {
               guardianContact2: rl.guardian_contact_2,
               guardianProfession: rl.guardian_profession,
               guardianLocation: rl.guardian_location,
+              status: rl.status || local?.status || 'Active',
               synced: true,
-              supabaseId: rl.id
+              supabaseId: rl.id,
+              aliasSupabaseIds: Array.from(new Set([rl.id, ...(local?.aliasSupabaseIds || [])].filter(Boolean)))
             };
 
             if (!local) {

@@ -139,15 +139,14 @@ function ReloadPrompt() {
 
       if (bustShellCache) {
         try {
-          if ('caches' in window) {
-            const keys = await window.caches.keys();
-            await Promise.all(
-              keys
-                .filter((k) => k.startsWith('workbox-precache'))
-                .map((k) => window.caches.delete(k))
-            );
+          // Refresh the backup app-shell cache WITHOUT deleting active `workbox-precache*` caches!
+          // Deleting `workbox-precache` while a Service Worker is active breaks Workbox's
+          // `createHandlerBoundToURL('/index.html')` and causes ERR_FAILED on page refreshes.
+          const freshShell = await fetch(window.location.origin + '/index.html', { cache: 'reload' }).catch(() => null);
+          if (freshShell && freshShell.ok && 'caches' in window) {
+            const shellCache = await window.caches.open('labour-edu-app-shell-v1');
+            await shellCache.put('/index.html', freshShell.clone());
           }
-          await fetch(window.location.origin + '/', { cache: 'reload' }).catch(() => {});
         } catch (_) {}
       }
 

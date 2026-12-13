@@ -1,14 +1,29 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { calculateCaTotal, calculateExamTotal, calculateTotal, calculateGrade, DEFAULT_GRADING_SCALE } from '../../lib/grading';
+import { filterSubjectsForLearner, formatSubjectNameForLearner } from '../../utils/languageUtils';
 import {
   termKey,
   yearKey,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
   dedupeCatalogByName,
   getSiblingClassIds,
   getSiblingSubjectIds,
   buildLearnerCanonicalMap,
+  buildSubjectCanonicalMap,
+  dedupeLearnersByCanonical,
   resolveEffectiveSubjectList,
-  scoreMatchesLearner
+  resolveScoreCardNumbers,
+  scoreRecordHasMarks,
+  scoreMatchesLearner,
+  toEpochMs
 } from '../../utils/scoreKeyUtils';
+
+const DEFAULT_CA_BREAKDOWN = [
+  { id: 'tests', label: 'Class Tests', count: 2, maxScore: 15, enabled: true },
+  { id: 'assignments', label: 'Group work', count: 2, maxScore: 10, enabled: true },
+  { id: 'projects', label: 'Project Work', count: 1, maxScore: 10, enabled: true }
+];
 
 const ClassBroadsheetModal = ({
   isOpen,
@@ -21,7 +36,9 @@ const ClassBroadsheetModal = ({
   learners = [],
   subjects = [],
   classSubjects = [],
-  scores = []
+  scores = [],
+  settings = null,
+  gradingScale = null
 }) => {
   const [currentClassId, setCurrentClassId] = useState(selectedClassId || '');
   const [currentTerm, setCurrentTerm] = useState(selectedTerm || 'Term 1');
@@ -67,20 +84,36 @@ const ClassBroadsheetModal = ({
 
   // ── Broadsheet Computation Engine ──────────────────────────────────────────
   const broadsheetData = useMemo(() => {
-    const canonicalLearnerMap = buildLearnerCanonicalMap(learners || []);
+    const canonicalLearnerMap = buildLearnerCanonicalMap(learners || [], classes || []);
+    const canonicalSubjectMap = buildSubjectCanonicalMap(subjects || []);
     const siblingClassIds = (currentClassId && currentClassId !== 'all')
       ? getSiblingClassIds(classes || [], currentClassId)
       : null;
 
+    const activeCols = Array.isArray(settings?.caBreakdown)
+      ? settings.caBreakdown.reduce((sum, comp) => sum + Math.max(0, parseInt(comp?.count, 10) || 0), 0)
+      : 0;
+    const effectiveSettings = (settings && activeCols > 0)
+      ? settings
+      : {
+          caWeight: settings?.caWeight ?? 30,
+          examWeight: settings?.examWeight ?? 70,
+          caModel: settings?.caModel || 'simple_mean',
+          caBestNCount: settings?.caBestNCount || '',
+          caBreakdown: DEFAULT_CA_BREAKDOWN
+        };
+
     const selectedNormTerm = termKey(currentTerm);
     const selectedNormYear = yearKey(currentAcademicYear);
+    const fallbackTerm = schoolInfo?.currentTerm || 'Term 1';
+    const fallbackYear = schoolInfo?.currentAcademicYear || '2025/2026';
 
-    // Filter term/year scores first so we never mix terms and can surface all scored subjects
+    // Filter term/year scores using the same period fallback normalization as Report Cards
     const matchingTermScores = (scores || []).filter(sc => {
-      const scTerm = termKey(sc.term || sc.termId);
-      const scYear = yearKey(sc.academicYear || sc.academic_year);
-      const termMatch = !scTerm || !selectedNormTerm || scTerm === selectedNormTerm;
-      const yearMatch = !scYear || !selectedNormYear || scYear === selectedNormYear;
+      const scTerm = termKey(resolveScoreTerm(sc.term || sc.termId, fallbackTerm));
+      const scYear = yearKey(resolveScoreAcademicYear(sc.academicYear || sc.academic_year, fallbackYear));
+      const termMatch = !selectedNormTerm || scTerm === selectedNormTerm;
+      const yearMatch = !selectedNormYear || scYear === selectedNormYear;
       return termMatch && yearMatch;
     });
 
@@ -98,18 +131,16 @@ const ClassBroadsheetModal = ({
         }
       });
 
-      const seenCanon = new Set();
-      targetLearners = targetLearners.filter(l => {
+      const candidatePool = targetLearners.filter(l => {
         const lCls = l.currentClassId ?? l.classId ?? l.class_id;
         const activeMatch = lCls !== undefined && lCls !== null && siblingClassIds.has(String(lCls));
         const canon = canonicalLearnerMap.get(String(l.supabaseId || l.id)) || String(l.id);
         const histMatch = historicalCanonIds.has(canon) || historicalCanonIds.has(String(l.id)) || (l.supabaseId && historicalCanonIds.has(String(l.supabaseId)));
-        if ((activeMatch || histMatch) && !seenCanon.has(canon)) {
-          seenCanon.add(canon);
-          return true;
-        }
-        return false;
+        return activeMatch || histMatch;
       });
+      targetLearners = dedupeLearnersByCanonical(candidatePool, classes || [], siblingClassIds, canonicalLearnerMap);
+    } else {
+      targetLearners = dedupeLearnersByCanonical(targetLearners, classes || [], null, canonicalLearnerMap);
     }
 
     const classLearnerScores = matchingTermScores.filter(sc =>
@@ -124,17 +155,33 @@ const ClassBroadsheetModal = ({
       }
     }
 
-    // Build multi-key score lookup map strictly from matchingTermScores (including canonical learner key)
+    // Build multi-key score lookup map strictly from matchingTermScores (never overwriting marked rows with empty 0-mark rows!)
     const scoreMap = new Map();
+    const shouldReplaceScoreEntry = (prev, candidate) => {
+      if (!prev) return true;
+      const prevMarks = scoreRecordHasMarks(prev);
+      const candMarks = scoreRecordHasMarks(candidate);
+      if (candMarks && !prevMarks) return true;
+      if (!candMarks && prevMarks) return false;
+      if (candidate.synced === false && prev.synced !== false) return true;
+      if (prev.synced === false && candidate.synced !== false) return false;
+      return toEpochMs(candidate.updatedAt ?? candidate.updated_at) >= toEpochMs(prev.updatedAt ?? prev.updated_at);
+    };
+
     matchingTermScores.forEach(sc => {
       const rawLid = String(sc.learnerId ?? sc.learner_id ?? '').trim();
       const canonLid = canonicalLearnerMap.get(rawLid);
       const lIdKeys = [sc.learnerId, sc.learner_id, rawLid, canonLid].filter(Boolean);
-      const sIdKeys = [sc.subjectId, sc.subject_id, String(sc.subjectId), String(sc.subject_id)].filter(Boolean);
+      const rawSid = String(sc.subjectId ?? sc.subject_id ?? '').trim();
+      const canonSub = canonicalSubjectMap.get(rawSid) || (!Number.isNaN(Number(rawSid)) ? canonicalSubjectMap.get(String(Number(rawSid))) : '');
+      const sIdKeys = [sc.subjectId, sc.subject_id, rawSid, canonSub].filter(Boolean);
 
       for (const lk of lIdKeys) {
         for (const sk of sIdKeys) {
-          scoreMap.set(`${lk}_${sk}`, sc);
+          const mapKey = `${lk}_${sk}`;
+          if (shouldReplaceScoreEntry(scoreMap.get(mapKey), sc)) {
+            scoreMap.set(mapKey, sc);
+          }
         }
       }
     });
@@ -147,18 +194,23 @@ const ClassBroadsheetModal = ({
         l.supabaseId,
         canonLid,
         ...(Array.isArray(l.aliasSupabaseIds) ? l.aliasSupabaseIds : []),
+        ...(Array.isArray(l.aliasIds) ? l.aliasIds : []),
         l.regNumber,
         l.enrollmentCode
       ].filter(Boolean);
       let grandTotal = 0;
       let count = 0;
       const subScores = {};
+      const scoredSubIdSet = new Set();
 
       targetSubjects.forEach(s => {
+        const canonSub = canonicalSubjectMap.get(String(s.id)) ||
+          (s.name ? `subj:${String(s.name).trim().toLowerCase().replace(/\s+/g, ' ')}` : '');
         const sKeys = Array.from(new Set([
           s.id,
           String(s.id),
           s.supabaseId,
+          canonSub,
           ...(Array.isArray(s.aliasIds) ? s.aliasIds : []),
           ...Array.from(getSiblingSubjectIds(subjects || [], s.id))
         ].filter(Boolean)));
@@ -166,56 +218,51 @@ const ClassBroadsheetModal = ({
 
         for (const lk of lKeys) {
           for (const sk of sKeys) {
-            sc = scoreMap.get(`${lk}_${sk}`);
-            if (sc) break;
+            const candidate = scoreMap.get(`${lk}_${sk}`);
+            if (candidate && shouldReplaceScoreEntry(sc, candidate)) {
+              sc = candidate;
+            }
           }
-          if (sc) break;
         }
 
         // Direct fallback search strictly within matchingTermScores (never leak another term!)
         if (!sc && matchingTermScores.length > 0) {
           sc = matchingTermScores.find(item => {
             const itemSId = String(item.subjectId || item.subject_id || '');
-            const matchS = sKeys.some(k => String(k) === itemSId);
+            const itemCanon = canonicalSubjectMap.get(itemSId) || '';
+            const matchS = sKeys.some(k => String(k) === itemSId) || (canonSub && itemCanon === canonSub);
             return matchS && scoreMatchesLearner(item, l, canonicalLearnerMap);
           });
         }
 
         if (sc) {
-          const caRaw = sc.classScore ?? sc.caScore ?? sc.class_score;
-          const examRaw = sc.examScore ?? sc.exam_score;
-          const totRaw = sc.totalScore ?? sc.total_score;
-
-          const hasCa = caRaw !== undefined && caRaw !== null && caRaw !== '' && !isNaN(Number(caRaw));
-          const hasExam = examRaw !== undefined && examRaw !== null && examRaw !== '' && !isNaN(Number(examRaw));
-
-          const caVal = hasCa ? Number(caRaw) : null;
-          const examVal = hasExam ? Number(examRaw) : null;
-
-          let totVal = null;
-          if (totRaw !== undefined && totRaw !== null && totRaw !== '' && !isNaN(Number(totRaw))) {
-            totVal = Number(totRaw);
-          } else if (hasCa || hasExam) {
-            totVal = (caVal || 0) + (examVal || 0);
+          if (scoreRecordHasMarks(sc)) {
+            scoredSubIdSet.add(String(s.id));
+            sKeys.forEach(k => scoredSubIdSet.add(String(k)));
           }
+          const activeScale = (Array.isArray(gradingScale) && gradingScale.length > 0) ? gradingScale : DEFAULT_GRADING_SCALE;
+          const getGradeHelper = (total, scale) => {
+            if (total === null || total === undefined || isNaN(total)) return { grade: '—', remark: '—' };
+            return calculateGrade(Number(total), scale);
+          };
+          const { ca, exam, total, grade } = resolveScoreCardNumbers(
+            sc,
+            effectiveSettings,
+            activeScale,
+            { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade: getGradeHelper }
+          );
 
-          if (totVal !== null) {
-            grandTotal += totVal;
+          if (total !== null && !Number.isNaN(Number(total))) {
+            grandTotal += Number(total);
             count += 1;
-          }
-
-          // Fallback grade calculation if missing
-          let calcGrade = sc.grade;
-          if (!calcGrade && totVal !== null) {
-            calcGrade = totVal >= 80 ? '1' : totVal >= 70 ? '2' : totVal >= 60 ? '3' : totVal >= 55 ? '4' : totVal >= 50 ? '5' : totVal >= 40 ? '6' : totVal >= 35 ? '7' : totVal >= 30 ? '8' : '9';
           }
 
           subScores[s.id] = {
             name: s.name,
-            ca: hasCa ? caVal : '—',
-            exam: hasExam ? examVal : '—',
-            total: totVal !== null ? totVal : '—',
-            grade: totVal !== null ? (calcGrade || '—') : '—'
+            ca: ca !== null ? Number(ca).toFixed(1) : '—',
+            exam: exam !== null ? Number(exam).toFixed(1) : '—',
+            total: total !== null ? Number(total).toFixed(1) : '—',
+            grade: total !== null ? (grade || '—') : '—'
           };
         } else {
           subScores[s.id] = { name: s.name, ca: '—', exam: '—', total: '—', grade: '—' };
@@ -224,15 +271,17 @@ const ClassBroadsheetModal = ({
 
       const average = count > 0 ? (grandTotal / count).toFixed(1) : 0;
       const rowClassName = selectedClassObj?.name || 'Class —';
+      const cardSubjects = filterSubjectsForLearner(targetSubjects, l, scoredSubIdSet);
 
       return {
         learner: l,
         fullName: l.fullName || `${l.firstName || ''} ${l.lastName || ''}`.trim() || 'Unnamed Learner',
         regNumber: l.regNumber || l.enrollmentCode || '—',
         className: rowClassName,
-        grandTotal,
+        grandTotal: parseFloat(grandTotal.toFixed(1)),
         average: Number(average),
-        subScores
+        subScores,
+        cardSubjects
       };
     });
 
@@ -249,7 +298,7 @@ const ClassBroadsheetModal = ({
     });
 
     return { rows, subjects: targetSubjects };
-  }, [learners, subjects, classSubjects, scores, currentClassId, currentTerm, currentAcademicYear, selectedClassObj]);
+  }, [learners, classes, subjects, classSubjects, scores, settings, gradingScale, schoolInfo, currentClassId, currentTerm, currentAcademicYear, selectedClassObj]);
 
   // Split broadsheet rows into explicit paper pages (e.g. 6 learners per sheet)
   const cardPages = useMemo(() => {
@@ -690,13 +739,13 @@ const ClassBroadsheetModal = ({
                               </tr>
                             </thead>
                             <tbody>
-                              {broadsheetData.subjects.map((sub, sIdx) => {
+                              {(row.cardSubjects || broadsheetData.subjects).map((sub, sIdx) => {
                                 const sc = row.subScores[sub.id] || { ca: '—', exam: '—', total: '—', grade: '—' };
                                 const gBadge = getGradeBadge(sc.grade);
                                 return (
                                   <tr key={sIdx} style={{ borderBottom: '1px solid #F8FAFC', textAlign: 'center' }}>
                                     <td style={{ padding: '2px 4px', textAlign: 'left', fontWeight: 600, color: '#334155', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100px' }}>
-                                      {sub.name}
+                                      {formatSubjectNameForLearner(sub.name, row.learner)}
                                     </td>
                                     <td style={{ padding: '2px 2px', color: '#64748B' }}>{sc.ca}</td>
                                     <td style={{ padding: '2px 2px', color: '#64748B' }}>{sc.exam}</td>

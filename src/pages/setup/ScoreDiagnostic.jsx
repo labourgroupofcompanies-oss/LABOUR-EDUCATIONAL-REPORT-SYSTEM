@@ -15,6 +15,13 @@ import {
   termsMatch,
   yearsMatch,
   buildLearnerCanonicalMap,
+  dedupeLearnersByCanonical,
+  getLearnerKeySet,
+  normalizeCaScores,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
+  scoreRecordHasMarks,
+  findStrandedLocalScores,
   isUuid
 } from '../../utils/scoreKeyUtils';
 
@@ -98,36 +105,45 @@ const ScoreDiagnostic = () => {
   const groups = useMemo(() => {
     if (!localScores || !classes || !subjects || !learners) return [];
 
-    const classMap   = new Map((classes  || []).map(c => [Number(c.id), c.name]));
-    const subjectMap = new Map((subjects || []).map(s => [Number(s.id), s.name]));
-    const canonicalLearnerMap = buildLearnerCanonicalMap(learners);
+    const classMap   = new Map((classes  || []).flatMap(c => [[Number(c.id), c.name], [String(c.id), c.name], ...(c.supabaseId ? [[String(c.supabaseId), c.name]] : [])]));
+    const subjectMap = new Map((subjects || []).flatMap(s => [[Number(s.id), s.name], [String(s.id), s.name], ...(s.supabaseId ? [[String(s.supabaseId), s.name]] : [])]));
+    const canonicalLearnerMap = buildLearnerCanonicalMap(learners, classes);
+    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
+    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
 
-    // Index learners
+    // Index learners across all duplicate copies & alias IDs
     const learnerMap = new Map();
-    learners.forEach(l => {
-      if (l.supabaseId) learnerMap.set(String(l.supabaseId), l);
-      learnerMap.set(String(l.id), l);
+    const unifiedLearners = dedupeLearnersByCanonical(learners, classes, null, canonicalLearnerMap);
+    unifiedLearners.forEach(ul => {
+      for (const k of getLearnerKeySet(ul)) {
+        learnerMap.set(k, ul);
+        const c = canonicalLearnerMap.get(k);
+        if (c) learnerMap.set(c, ul);
+      }
     });
 
     const groupLabels = new Map();
 
-    // Index cloud scores
+    // Index cloud scores (track whether cloud row actually has non-empty marks)
     const cloudIndex = new Map();
     cloudScores.forEach(cs => {
-      const cTerm = normalizeTerm(cs.term);
-      const cYear = normalizeAcademicYear(cs.academic_year);
+      const cTerm = resolveScoreTerm(cs.term, fallbackTerm);
+      const cYear = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
       const key = `${Number(cs.class_id)}|${Number(cs.subject_id)}|${termKey(cTerm)}|${yearKey(cYear)}`;
       if (!groupLabels.has(key)) groupLabels.set(key, { term: cTerm, academicYear: cYear });
-      if (!cloudIndex.has(key)) cloudIndex.set(key, new Set());
+      if (!cloudIndex.has(key)) cloudIndex.set(key, new Map());
       const canonLid = canonicalLearnerMap.get(String(cs.learner_id)) || String(cs.learner_id);
-      cloudIndex.get(key).add(canonLid);
+      const prev = cloudIndex.get(key).get(canonLid);
+      if (!prev || (!scoreRecordHasMarks(prev) && scoreRecordHasMarks(cs))) {
+        cloudIndex.get(key).set(canonLid, cs);
+      }
     });
 
     // Index local scores
     const localIndex = new Map();
     localScores.forEach(ls => {
-      const lTerm = normalizeTerm(ls.term);
-      const lYear = normalizeAcademicYear(ls.academicYear);
+      const lTerm = resolveScoreTerm(ls.term, fallbackTerm);
+      const lYear = resolveScoreAcademicYear(ls.academicYear, fallbackYear);
       const key = `${Number(ls.classId)}|${Number(ls.subjectId)}|${termKey(lTerm)}|${yearKey(lYear)}`;
       if (!groupLabels.has(key)) groupLabels.set(key, { term: lTerm, academicYear: lYear });
       if (!localIndex.has(key)) localIndex.set(key, []);
@@ -144,22 +160,37 @@ const ScoreDiagnostic = () => {
       const term = labels.term;
       const academicYear = labels.academicYear;
       const localEntries  = localIndex.get(key) || [];
-      const cloudLearnerIds = cloudIndex.get(key) || new Set();
+      const cloudMapForGroup = cloudIndex.get(key) || new Map();
 
       // Build per-learner rows using canonical learner IDs
-      const localLearnerIds = new Set(localEntries.map(s => canonicalLearnerMap.get(String(s.learnerId)) || String(s.learnerId)));
+      const localMapForGroup = new Map();
+      localEntries.forEach(s => {
+        const canon = canonicalLearnerMap.get(String(s.learnerId)) || String(s.learnerId);
+        const prev = localMapForGroup.get(canon);
+        if (!prev || (!scoreRecordHasMarks(prev) && scoreRecordHasMarks(s))) {
+          localMapForGroup.set(canon, s);
+        }
+      });
+      const localLearnerIds = new Set(localMapForGroup.keys());
+      const cloudLearnerIds = new Set(cloudMapForGroup.keys());
       const allLearnerIds   = new Set([...localLearnerIds, ...cloudLearnerIds]);
 
       let syncedCount = 0, localOnlyCount = 0, cloudOnlyCount = 0;
       const rows = [];
 
       allLearnerIds.forEach(lid => {
-        const inLocal = localLearnerIds.has(lid);
-        const inCloud = cloudLearnerIds.has(lid);
+        const localRec = localMapForGroup.get(lid);
+        const cloudRec = cloudMapForGroup.get(lid);
+        const inLocal = Boolean(localRec);
+        const inCloud = Boolean(cloudRec);
+        const localMarksExceedCloud = inLocal && inCloud && (
+          (scoreRecordHasMarks(localRec) && !scoreRecordHasMarks(cloudRec)) ||
+          (Boolean(localRec.isSubmitted) && !Boolean(cloudRec.is_submitted))
+        );
         const learner = learnerMap.get(lid) || learnerMap.get(String(lid));
         let rowStatus;
-        if (inLocal && inCloud) { rowStatus = 'synced'; syncedCount++; }
-        else if (inLocal && !inCloud) { rowStatus = 'local_only'; localOnlyCount++; }
+        if (inLocal && inCloud && !localMarksExceedCloud) { rowStatus = 'synced'; syncedCount++; }
+        else if (inLocal && (!inCloud || localMarksExceedCloud)) { rowStatus = 'local_only'; localOnlyCount++; }
         else { rowStatus = 'cloud_only'; cloudOnlyCount++; }
 
         rows.push({
@@ -216,30 +247,44 @@ const ScoreDiagnostic = () => {
 
   const [isRepairingAll, setIsRepairingAll] = useState(false);
 
-  // ── Non-destructive repair: heal local keys, pull missing cloud_only scores into Dexie, and upsert local_only scores ──
+  // ── Non-destructive repair: heal local keys, re-queue stranded local scores, pull missing cloud_only scores into Dexie, and upsert ──
   const handleRepairAllKeysAndSync = useCallback(async () => {
     if (!schoolId) return;
     setIsRepairingAll(true);
     try {
-      const schoolLearners = await db.learners
-        .filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId))
-        .toArray();
-      const uuidByLocalId = new Map();
+      const [schoolLearners, schoolClasses, schoolSubjects, localSchool] = await Promise.all([
+        db.learners.filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)).toArray(),
+        db.classes.where('schoolId').equals(schoolId).toArray(),
+        db.subjects.where('schoolId').equals(schoolId).toArray(),
+        db.schools.get(schoolId).catch(() => null)
+      ]);
+      const fallbackTerm = normalizeTerm(localSchool?.currentTerm) || 'Term 1';
+      const fallbackYear = normalizeAcademicYear(localSchool?.currentAcademicYear) || '2025/2026';
+      const canonicalMap = buildLearnerCanonicalMap(schoolLearners, schoolClasses);
+      const uuidByAnyKey = new Map();
       for (const l of schoolLearners) {
-        if (l.supabaseId && isUuid(l.supabaseId) && l.id !== undefined) {
-          uuidByLocalId.set(String(l.id), l.supabaseId);
+        const canon = canonicalMap.get(String(l.supabaseId || l.id));
+        const targetUuid = isUuid(canon) ? canon : (isUuid(l.supabaseId) ? l.supabaseId : null);
+        if (targetUuid) {
+          for (const k of getLearnerKeySet(l)) {
+            uuidByAnyKey.set(k, targetUuid);
+          }
         }
       }
 
-      // 1. Heal local db.scores integer learnerIds -> supabaseId & normalize term/year
+      // 1. Heal local db.scores integer/alias learnerIds -> canonical supabaseId, normalize term/year, and flag stranded rows unsynced
       const allLocal = await db.scores.where('schoolId').equals(String(schoolId)).toArray();
+      const strandedRows = findStrandedLocalScores(allLocal, cloudScores || [], schoolLearners, schoolSubjects, schoolClasses);
+      const strandedIdSet = new Set(strandedRows.map(s => s.id).filter(v => v !== undefined));
+
       const seenNatural = new Map();
       const dupIds = [];
       for (const s of allLocal) {
-        const healedLid = uuidByLocalId.get(String(s.learnerId)) || s.learnerId;
-        const cleanT = normalizeTerm(s.term);
-        const cleanY = normalizeAcademicYear(s.academicYear);
-        if (healedLid !== s.learnerId || cleanT !== s.term || cleanY !== s.academicYear) {
+        const healedLid = uuidByAnyKey.get(String(s.learnerId)) || s.learnerId;
+        const cleanT = resolveScoreTerm(s.term, fallbackTerm);
+        const cleanY = resolveScoreAcademicYear(s.academicYear, fallbackYear);
+        const shouldMarkUnsynced = strandedIdSet.has(s.id) || healedLid !== s.learnerId || cleanT !== s.term || cleanY !== s.academicYear;
+        if (shouldMarkUnsynced && (s.synced !== false || healedLid !== s.learnerId || cleanT !== s.term || cleanY !== s.academicYear)) {
           await db.scores.update(s.id, { learnerId: healedLid, term: cleanT, academicYear: cleanY, synced: false });
           s.learnerId = healedLid;
           s.term = cleanT;
@@ -248,9 +293,15 @@ const ScoreDiagnostic = () => {
         }
         const nk = `${healedLid}|${Number(s.subjectId)}|${termKey(cleanT)}|${yearKey(cleanY)}`;
         if (seenNatural.has(nk)) {
-          dupIds.push(s.id);
+          const prev = seenNatural.get(nk);
+          if (!scoreRecordHasMarks(prev) && scoreRecordHasMarks(s)) {
+            dupIds.push(prev.id);
+            seenNatural.set(nk, s);
+          } else {
+            dupIds.push(s.id);
+          }
         } else {
-          seenNatural.set(nk, s.id);
+          seenNatural.set(nk, s);
         }
       }
       if (dupIds.length > 0) {
@@ -260,8 +311,8 @@ const ScoreDiagnostic = () => {
       // 2. Backfill any cloud_only scores into local Dexie so offline Report Cards have 100% parity
       for (const cs of cloudScores || []) {
         if (!cs?.learner_id || !cs?.subject_id) continue;
-        const cleanT = normalizeTerm(cs.term);
-        const cleanY = normalizeAcademicYear(cs.academic_year);
+        const cleanT = resolveScoreTerm(cs.term, fallbackTerm);
+        const cleanY = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
         const nk = `${cs.learner_id}|${Number(cs.subject_id)}|${termKey(cleanT)}|${yearKey(cleanY)}`;
         if (!seenNatural.has(nk)) {
           await db.scores.add({
@@ -269,7 +320,7 @@ const ScoreDiagnostic = () => {
             schoolId,
             classId: cs.class_id,
             subjectId: cs.subject_id,
-            caScores: cs.ca_scores || [],
+            caScores: normalizeCaScores(cs.ca_scores),
             examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
             classScore: cs.class_score ?? 0,
             totalScore: cs.total_score ?? 0,

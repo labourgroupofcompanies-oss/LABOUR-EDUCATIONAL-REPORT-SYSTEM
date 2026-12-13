@@ -33,7 +33,9 @@ import {
   termsMatch,
   yearsMatch,
   isUuid,
-  toEpochMs
+  toEpochMs,
+  scoreRecordHasMarks,
+  normalizeEntityName
 } from '../utils/scoreKeyUtils';
 
 const MAX_RETRIES = 8;     // Only for true server-side errors, not network errors
@@ -428,15 +430,29 @@ export const drainOutbox = async (ignoreOnlineCheck = false) => {
       return;
     }
 
-    // Read current school context from local session to prevent cross-school outbox execution
+    // Read current school context from local session (with Dexie profile fallback) to prevent cross-school outbox execution
     let currentSchoolId = null;
     try {
       const sessionStr = localStorage.getItem('labour_edu_session');
       if (sessionStr) {
         const session = JSON.parse(sessionStr);
         currentSchoolId = session?.schoolId ? String(session.schoolId) : null;
+        if (!currentSchoolId && session?.id) {
+          const cachedProfile = await db.profiles.get(session.id).catch(() => null);
+          if (cachedProfile?.schoolId) {
+            currentSchoolId = String(cachedProfile.schoolId);
+          }
+        }
       }
     } catch (_) {}
+
+    // Ensure JWT user_metadata.school_id aligns with active school before draining score/summary mutations
+    if (authUser && currentSchoolId && navigator.onLine && authUser.user_metadata?.school_id !== currentSchoolId) {
+      try {
+        await supabase.auth.updateUser({ data: { school_id: currentSchoolId } });
+        await supabase.auth.refreshSession();
+      } catch (_) {}
+    }
 
     // Sweep any locally saved unsynced scores/summaries into db.outbox before draining
     await sweepUnsyncedScoresToOutbox(currentSchoolId);
@@ -513,7 +529,9 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
         if (remoteByName?.id) {
           subMap.set(sId, remoteByName.id);
           try {
-            await db.scores.where('subjectId').equals(sId).modify({ subjectId: remoteByName.id });
+            await db.scores
+              .filter(s => String(s.subjectId) === String(sId) && String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+              .modify({ subjectId: remoteByName.id });
             await db.subjects.delete(sId);
             await db.subjects.put({ ...localSub, id: remoteByName.id });
           } catch (_) {}
@@ -526,7 +544,9 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
           if (newSub?.id) {
             subMap.set(sId, newSub.id);
             try {
-              await db.scores.where('subjectId').equals(sId).modify({ subjectId: newSub.id });
+              await db.scores
+                .filter(s => String(s.subjectId) === String(sId) && String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+                .modify({ subjectId: newSub.id });
               await db.subjects.delete(sId);
               await db.subjects.put({ ...localSub, id: newSub.id });
             } catch (_) {}
@@ -589,7 +609,9 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
         if (remoteByName?.id) {
           clsMap.set(cId, remoteByName.id);
           try {
-            await db.scores.where('classId').equals(cId).modify({ classId: remoteByName.id });
+            await db.scores
+              .filter(s => String(s.classId) === String(cId) && String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+              .modify({ classId: remoteByName.id });
             await db.classes.delete(cId);
             await db.classes.put({ ...localCls, id: remoteByName.id });
           } catch (_) {}
@@ -602,7 +624,9 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
           if (newCls?.id) {
             clsMap.set(cId, newCls.id);
             try {
-              await db.scores.where('classId').equals(cId).modify({ classId: newCls.id });
+              await db.scores
+                .filter(s => String(s.classId) === String(cId) && String(s.schoolId || s.school_id || '') === String(targetSchoolId))
+                .modify({ classId: newCls.id });
               await db.classes.delete(cId);
               await db.classes.put({ ...localCls, id: newCls.id });
             } catch (_) {}
@@ -614,32 +638,54 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
     }
   }
 
-  // 3. Resolve Learners (check cloud, local Dexie, or auto-create if missing)
+  // 3. Resolve Learners (check cloud, local Dexie, aliases, regNumber, or auto-create if missing)
+  const crossTenantLearnerIds = new Set();
   for (const lId of learnerIds) {
     if (learnerMap.has(lId)) continue;
     try {
       let cloudLearnerId = null;
-      const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(lId);
-      if (isUuid) {
+      const isUuidVal = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(lId));
+      if (isUuidVal) {
         const { data: remL } = await supabase.from('report_learners').select('id').eq('id', lId).maybeSingle();
         if (remL?.id) cloudLearnerId = remL.id;
       }
 
       if (!cloudLearnerId) {
-        const localLearner = await db.learners.get(lId).catch(() => null)
-          || await db.learners.get(Number(lId)).catch(() => null)
-          || await db.learners.where('supabaseId').equals(lId).first().catch(() => null);
+        let localLearner = await db.learners.get(lId).catch(() => null)
+          || (!Number.isNaN(Number(lId)) ? await db.learners.get(Number(lId)).catch(() => null) : null)
+          || await db.learners.where('supabaseId').equals(String(lId)).first().catch(() => null)
+          || await db.learners.where('regNumber').equals(String(lId)).first().catch(() => null);
+
+        if (!localLearner) {
+          localLearner = await db.learners
+            .filter(l =>
+              String(l.schoolId || l.school_id || '') === String(targetSchoolId) &&
+              Array.isArray(l.aliasSupabaseIds) &&
+              l.aliasSupabaseIds.some(a => String(a) === String(lId))
+            )
+            .first()
+            .catch(() => null);
+        }
 
         if (localLearner) {
           const belongsToTarget = (String(localLearner.schoolId) === String(targetSchoolId) || String(localLearner.school_id || '') === String(targetSchoolId));
           if (!belongsToTarget) {
             console.warn(`[SyncEngine] ⛔ Refusing to resolve or auto-create learner ${lId} under school ${targetSchoolId} — learner belongs to school ${localLearner.schoolId}.`);
+            crossTenantLearnerIds.add(String(lId));
             continue;
           }
 
-          if (localLearner.supabaseId) {
-            const { data: remCheck } = await supabase.from('report_learners').select('id').eq('id', localLearner.supabaseId).maybeSingle();
-            if (remCheck?.id) cloudLearnerId = remCheck.id;
+          const candidateUuids = Array.from(new Set([
+            localLearner.supabaseId,
+            ...(Array.isArray(localLearner.aliasSupabaseIds) ? localLearner.aliasSupabaseIds : [])
+          ].filter(v => isUuid(String(v || '')))));
+
+          for (const candUuid of candidateUuids) {
+            const { data: remCheck } = await supabase.from('report_learners').select('id').eq('id', candUuid).maybeSingle();
+            if (remCheck?.id) {
+              cloudLearnerId = remCheck.id;
+              break;
+            }
           }
 
           if (!cloudLearnerId && localLearner.regNumber) {
@@ -715,14 +761,18 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
     }
   }
 
-  // Remap rows and only keep valid verified foreign keys
+  // Remap rows and retain unresolved same-school rows for safe retry (never silently drop recorded marks!)
   const resolvedRows = [];
+  const unresolvedRows = [];
   for (const r of rows) {
+    if (crossTenantLearnerIds.has(String(r.learner_id))) {
+      continue;
+    }
     const targetSubId = subMap.get(r.subject_id) || r.subject_id;
     const targetLearnerId = learnerMap.get(r.learner_id) || r.learner_id;
     const targetClassId = clsMap.get(r.class_id) || r.class_id;
 
-    const isLearnerUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(targetLearnerId);
+    const isLearnerUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(targetLearnerId || ''));
 
     // If learner is valid UUID in cloud and subject is resolved in cloud, retain row
     if (isLearnerUuid && (learnerMap.has(r.learner_id) || learnerMap.has(targetLearnerId)) && (subMap.has(r.subject_id) || subMap.has(targetSubId))) {
@@ -732,6 +782,8 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
         subject_id: targetSubId,
         class_id: targetClassId,
       });
+    } else if (scoreRecordHasMarks(r) || String(r.school_id || '') === String(targetSchoolId)) {
+      unresolvedRows.push(r);
     }
   }
 
@@ -742,7 +794,7 @@ const resolveScoresForeignKeys = async (rows, deleteFilter, schoolId) => {
     class_id: clsMap.get(deleteFilter.class_id) || deleteFilter.class_id,
   } : deleteFilter;
 
-  return { rows: resolvedRows, deleteFilter: resolvedFilter };
+  return { rows: resolvedRows, unresolvedRows, deleteFilter: resolvedFilter };
 };
 
 /**
@@ -773,22 +825,7 @@ const upsertReportScoresSafely = async (rawRows, groupMeta, item) => {
   // 2. Resolve foreign keys (subjects, classes, learners)
   const resolved = await resolveScoresForeignKeys(dedupedRows, groupMeta, item.schoolId);
   let cleanRows = resolved.rows;
-
-  // Identify any rows whose local school learner still couldn't resolve (e.g. transient auth/network error)
-  const targetSchoolId = item.schoolId || groupMeta?.school_id || dedupedRows[0]?.school_id;
-  const unresolvedLocalRows = [];
-  if (cleanRows.length < dedupedRows.length) {
-    const resolvedInputIds = new Set(cleanRows.map(r => String(r.learner_id)));
-    for (const orig of dedupedRows) {
-      if (resolvedInputIds.has(String(orig.learner_id))) continue;
-      const localL = await db.learners.get(orig.learner_id).catch(() => null)
-        || await db.learners.get(Number(orig.learner_id)).catch(() => null)
-        || await db.learners.where('supabaseId').equals(String(orig.learner_id)).first().catch(() => null);
-      if (localL && String(localL.schoolId || localL.school_id || '') === String(targetSchoolId)) {
-        unresolvedLocalRows.push(orig);
-      }
-    }
-  }
+  const unresolvedLocalRows = Array.isArray(resolved.unresolvedRows) ? [...resolved.unresolvedRows] : [];
 
   if (cleanRows.length === 0) {
     if (unresolvedLocalRows.length > 0) {
@@ -952,7 +989,7 @@ const markLocalScoresSynced = async (syncedRows = []) => {
         .where('schoolId').equals(String(r.school_id))
         .filter(s =>
           (String(s.learnerId) === String(r.learner_id)) &&
-          Number(s.subjectId) === Number(r.subject_id) &&
+          (String(s.subjectId) === String(r.subject_id) || (!Number.isNaN(Number(s.subjectId)) && !Number.isNaN(Number(r.subject_id)) && Number(s.subjectId) === Number(r.subject_id))) &&
           termsMatch(s.term, r.term) &&
           yearsMatch(s.academicYear, r.academic_year) &&
           (!syncedMs || !toEpochMs(s.updatedAt) || toEpochMs(s.updatedAt) <= syncedMs)
@@ -1710,12 +1747,23 @@ const healForeignKey = async (opError, item, payload) => {
     if (item.operation === 'delete') {
       const filter = payload.filter || {};
       if (item.table === 'report_classes' && filter.id) {
-        console.log(`[SyncEngine] 🔄 Healing FK violation on delete report_classes ${filter.id}...`);
+        console.log(`[SyncEngine] 🔄 Healing FK violation on delete report_classes ${filter.id} (preserving all report_scores)...`);
+        const targetSchoolId = filter.school_id || item.schoolId;
+        let survivingClassId = null;
+        if (targetSchoolId) {
+          const { data: targetRow } = await supabase.from('report_classes').select('name').eq('id', filter.id).maybeSingle();
+          const targetNorm = normalizeEntityName(targetRow?.name);
+          if (targetNorm) {
+            const { data: remClasses } = await supabase.from('report_classes').select('id, name').eq('school_id', targetSchoolId).neq('id', filter.id);
+            const match = (remClasses || []).find(rc => normalizeEntityName(rc.name) === targetNorm);
+            if (match?.id) survivingClassId = match.id;
+          }
+        }
         await Promise.allSettled([
-          supabase.from('report_learners').update({ class_id: null }).eq('class_id', filter.id),
+          supabase.from('report_learners').update({ class_id: survivingClassId }).eq('class_id', filter.id),
+          supabase.from('report_scores').update({ class_id: survivingClassId }).eq('class_id', filter.id),
           supabase.from('report_class_subjects').delete().eq('class_id', filter.id),
-          supabase.from('report_teacher_assignments').delete().eq('class_id', filter.id),
-          supabase.from('report_scores').delete().eq('class_id', filter.id)
+          supabase.from('report_teacher_assignments').delete().eq('class_id', filter.id)
         ]);
         const { error: retryErr } = await supabase.from('report_classes').delete().eq('id', filter.id);
         if (!retryErr) return null;
@@ -1723,11 +1771,62 @@ const healForeignKey = async (opError, item, payload) => {
       }
 
       if (item.table === 'report_subjects' && filter.id) {
-        console.log(`[SyncEngine] 🔄 Healing FK violation on delete report_subjects ${filter.id}...`);
+        console.log(`[SyncEngine] 🔄 Healing FK violation on delete report_subjects ${filter.id} (zero score-loss policy)...`);
+        const targetSchoolId = filter.school_id || item.schoolId;
+        let survivingSubId = null;
+        if (targetSchoolId) {
+          const { data: targetRow } = await supabase.from('report_subjects').select('name').eq('id', filter.id).maybeSingle();
+          const targetNorm = normalizeEntityName(targetRow?.name);
+          if (targetNorm) {
+            const { data: remSubs } = await supabase.from('report_subjects').select('id, name').eq('school_id', targetSchoolId).neq('id', filter.id);
+            const match = (remSubs || []).find(rs => normalizeEntityName(rs.name) === targetNorm);
+            if (match?.id) survivingSubId = match.id;
+          }
+        }
+
+        if (survivingSubId) {
+          const { data: depScores } = await supabase.from('report_scores').select('*').eq('subject_id', filter.id);
+          for (const sc of depScores || []) {
+            const { error: repErr } = await supabase.from('report_scores').update({ subject_id: survivingSubId }).eq('id', sc.id);
+            if (repErr) {
+              // Merge into surviving natural-key row if surviving row has no marks
+              const { data: conflictRow } = await supabase
+                .from('report_scores')
+                .select('*')
+                .eq('school_id', sc.school_id)
+                .eq('learner_id', sc.learner_id)
+                .eq('subject_id', survivingSubId)
+                .eq('term', sc.term)
+                .eq('academic_year', sc.academic_year)
+                .maybeSingle();
+              if (conflictRow) {
+                if (!scoreRecordHasMarks(conflictRow) && scoreRecordHasMarks(sc)) {
+                  await supabase.from('report_scores').update({
+                    ca_scores: sc.ca_scores,
+                    exam_score: sc.exam_score,
+                    class_score: sc.class_score,
+                    total_score: sc.total_score,
+                    grade: sc.grade,
+                    remark: sc.remark,
+                    is_submitted: sc.is_submitted || conflictRow.is_submitted
+                  }).eq('id', conflictRow.id);
+                }
+                await supabase.from('report_scores').delete().eq('id', sc.id);
+              }
+            }
+          }
+        } else {
+          // NEVER delete student scores when no surviving sibling subject exists!
+          const { count } = await supabase.from('report_scores').select('id', { count: 'exact', head: true }).eq('subject_id', filter.id);
+          if ((count || 0) > 0) {
+            console.warn(`[SyncEngine] 🛡️ Blocked destructive delete of report_subjects ${filter.id}: ${count} student score(s) depend on it.`);
+            return opError;
+          }
+        }
+
         await Promise.allSettled([
           supabase.from('report_class_subjects').delete().eq('subject_id', filter.id),
-          supabase.from('report_teacher_assignments').delete().eq('subject_id', filter.id),
-          supabase.from('report_scores').delete().eq('subject_id', filter.id)
+          supabase.from('report_teacher_assignments').delete().eq('subject_id', filter.id)
         ]);
         const { error: retryErr } = await supabase.from('report_subjects').delete().eq('id', filter.id);
         if (!retryErr) return null;

@@ -7,6 +7,7 @@ import { supabase } from '../../lib/supabase';
 import { useLiveQuery } from 'dexie-react-hooks';
 import LogoPreloader from '../../components/common/LogoPreloader';
 import { fetchAllPaginated } from '../../services/syncDown';
+import { sweepUnsyncedScoresToOutbox, drainOutbox } from '../../services/syncEngine';
 import {
   normalizeTerm,
   normalizeAcademicYear,
@@ -19,7 +20,12 @@ import {
   termsMatch,
   yearsMatch,
   mergeScoreRecords,
-  shouldCloudOverwriteLocal
+  shouldCloudOverwriteLocal,
+  buildLearnerCanonicalMap,
+  dedupeLearnersByCanonical,
+  getLearnerKeySet,
+  findStrandedLocalScores,
+  selectBestDefaultPeriod
 } from '../../utils/scoreKeyUtils';
 
 const MasterScoreViewer = () => {
@@ -299,7 +305,25 @@ const MasterScoreViewer = () => {
               }
             }
 
-            allScores = mergeScoreRecords(allScores, mappedCloud, mergedLearnersList, mergedSubjectsList);
+            allScores = mergeScoreRecords(allScores, mappedCloud, mergedLearnersList, mergedSubjectsList, mergedClassesList);
+          }
+
+          // Auto-upload any stranded local scores missing from Supabase
+          if (!scoreErr && Array.isArray(cloudScores)) {
+            const stranded = findStrandedLocalScores(
+              localScores || [],
+              cloudScores,
+              mergedLearnersList,
+              mergedSubjectsList,
+              mergedClassesList
+            );
+            if (stranded.length > 0) {
+              const idsToRequeue = stranded.filter(s => s.id !== undefined && s.synced !== false).map(s => s.id);
+              if (idsToRequeue.length > 0) {
+                await db.scores.where('id').anyOf(idsToRequeue).modify({ synced: false }).catch(() => null);
+              }
+              sweepUnsyncedScoresToOutbox(schoolId).then(() => drainOutbox()).catch(() => null);
+            }
           }
         } catch (cloudErr) {
           console.warn('[MasterScoreViewer] Could not fetch cloud data, reading Dexie:', cloudErr);
@@ -308,21 +332,16 @@ const MasterScoreViewer = () => {
 
       setScores(allScores);
 
-      // If the initial default period has 0 scores, auto-align once to the most recent period that has scores
+      // If the initial default period has 0 scores, auto-align once to the most populated period that has scores
       if (!autoAlignedPeriodRef.current && allScores.length > 0) {
         autoAlignedPeriodRef.current = true;
         const curY = normalizeAcademicYear(localSchool?.currentAcademicYear) || '2025/2026';
         const curT = normalizeTerm(localSchool?.currentTerm) || 'Term 1';
         const hasInDefault = allScores.some(s => yearsMatch(s.academicYear, curY) && termsMatch(s.term, curT));
         if (!hasInDefault) {
-          const sorted = [...allScores].sort((a, b) => {
-            const ya = String(a.academicYear || '');
-            const yb = String(b.academicYear || '');
-            if (ya !== yb) return yb.localeCompare(ya);
-            return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
-          });
-          if (sorted[0]?.academicYear) setSelectedAcademicYear(sorted[0].academicYear);
-          if (sorted[0]?.term) setSelectedTerm(sorted[0].term);
+          const bestPeriod = selectBestDefaultPeriod(allScores, curY, curT);
+          if (bestPeriod?.academicYear) setSelectedAcademicYear(bestPeriod.academicYear);
+          if (bestPeriod?.term) setSelectedTerm(bestPeriod.term);
         }
       }
     } catch (err) {
@@ -370,31 +389,26 @@ const MasterScoreViewer = () => {
 
   const learnerMap = useMemo(() => {
     const map = {};
+    const canonMap = buildLearnerCanonicalMap(learners, classes);
+    const deduped = dedupeLearnersByCanonical(learners, classes, null, canonMap);
+    const byCanon = new Map();
+    deduped.forEach(ul => {
+      for (const k of getLearnerKeySet(ul)) {
+        map[k] = ul;
+        const c = canonMap.get(k);
+        if (c) byCanon.set(c, ul);
+      }
+    });
     learners.forEach(l => {
-      if (l.id !== undefined && l.id !== null) {
-        map[l.id] = l;
-        map[String(l.id)] = l;
-      }
-      if (l.supabaseId) {
-        map[l.supabaseId] = l;
-        map[String(l.supabaseId)] = l;
-      }
-      if (Array.isArray(l.aliasSupabaseIds)) {
-        l.aliasSupabaseIds.forEach(aid => {
-          if (aid) map[String(aid)] = l;
-        });
-      }
-      if (l.regNumber) {
-        map[l.regNumber] = l;
-        map[String(l.regNumber).trim()] = l;
-      }
-      if (l.reg_number) {
-        map[l.reg_number] = l;
-        map[String(l.reg_number).trim()] = l;
+      for (const k of getLearnerKeySet(l)) {
+        if (!map[k]) {
+          const c = canonMap.get(k);
+          map[k] = (c && byCanon.get(c)) || l;
+        }
       }
     });
     return map;
-  }, [learners]);
+  }, [learners, classes]);
 
   // Deduplicated dropdown lists (preferring IDs that actually have recorded scores)
   const dedupedClasses = useMemo(() => {
@@ -700,6 +714,27 @@ const MasterScoreViewer = () => {
               }}
             >
               <i className="fas fa-file-excel"></i> Export CSV
+            </button>
+
+            <button
+              onClick={() => navigate('/score-diagnostic')}
+              title="Inspect & repair local vs cloud score sync health"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: '6px',
+                fontSize: '0.82rem',
+                fontWeight: 600,
+                padding: '0.5rem 0.95rem',
+                borderRadius: '8px',
+                border: '1px solid #E4E4E7',
+                background: '#FFFFFF',
+                color: '#09090B',
+                cursor: 'pointer',
+                transition: 'all 0.15s ease'
+              }}
+            >
+              <i className="fas fa-stethoscope"></i> Sync Health
             </button>
 
             <button

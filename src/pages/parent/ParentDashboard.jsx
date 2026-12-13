@@ -10,6 +10,16 @@ import LearnerPhoto from '../../components/common/LearnerPhoto';
 import HeadteacherGuideModal from '../../components/common/HeadteacherGuideModal';
 import LogoPreloader from '../../components/common/LogoPreloader';
 import PlatformBroadcastBanner from '../../components/common/PlatformBroadcastBanner';
+import {
+  normalizeTerm,
+  normalizeAcademicYear,
+  resolveScoreTerm,
+  resolveScoreAcademicYear,
+  termsMatch,
+  yearsMatch,
+  buildLearnerCanonicalMap,
+  scoreMatchesLearner
+} from '../../utils/scoreKeyUtils';
 
 const ParentDashboard = () => {
   const navigate = useNavigate();
@@ -249,97 +259,91 @@ const ParentDashboard = () => {
     [schoolId]
   );
 
-  // Sibling's average grade reactively from db.scores (multi-key matching)
-  const gradeAverage = useLiveQuery(async () => {
+  // Sibling stats / academic reports (matches across duplicate learner UUIDs & falls back to latest released term if current term is unreleased)
+  const siblingSummary = useLiveQuery(async () => {
     if (!activeSibling) return null;
-    const year = schoolInfo?.currentAcademicYear || '';
-    const term = schoolInfo?.currentTerm || '';
+    const year = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
+    const term = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
 
-    // Fix #1: Only show grade average if the report for this term is released
-    if (year && term) {
-      const allSummaries = await db.reportSummaries.toArray();
-      const lKeysForRelease = [
-        String(activeSibling.id || '').trim(),
-        String(activeSibling.supabaseId || '').trim()
-      ].filter(Boolean);
-      const termSummary = allSummaries.find(s => {
-        const sLId = String(s.learnerId || s.learner_id || '').trim();
-        return lKeysForRelease.includes(sLId) &&
-          String(s.academicYear || '').trim().toLowerCase() === String(year).trim().toLowerCase() &&
-          String(s.term || '').trim().toLowerCase() === String(term).trim().toLowerCase();
+    const [allSummaries, schoolLearners] = await Promise.all([
+      db.reportSummaries.toArray(),
+      schoolId ? db.learners.filter(l => String(l.schoolId || l.school_id || '') === String(schoolId)).toArray() : Promise.resolve([activeSibling])
+    ]);
+    const canonMap = buildLearnerCanonicalMap(schoolLearners, classes || []);
+
+    const learnerSums = allSummaries.filter(s => scoreMatchesLearner(s, activeSibling, canonMap));
+    if (learnerSums.length === 0) return null;
+
+    const currentMatched = learnerSums.filter(s =>
+      yearsMatch(resolveScoreAcademicYear(s.academicYear, year), year) &&
+      termsMatch(resolveScoreTerm(s.term, term), term)
+    );
+
+    const releasedCurrent = currentMatched.find(m => m.isReleased || m.is_released);
+    if (releasedCurrent) return releasedCurrent;
+
+    // If school moved to a new term that isn't released yet, show the most recent released report summary
+    const allReleased = learnerSums
+      .filter(m => m.isReleased || m.is_released)
+      .sort((a, b) => {
+        const ya = normalizeAcademicYear(a.academicYear);
+        const yb = normalizeAcademicYear(b.academicYear);
+        if (ya !== yb) return yb.localeCompare(ya);
+        return String(b.term || '').localeCompare(String(a.term || ''));
       });
-      if (!termSummary || !(termSummary.isReleased || termSummary.is_released)) {
-        return null; // Report not released — hide grade average
-      }
+    if (allReleased.length > 0) return allReleased[0];
+
+    return currentMatched[0] || null;
+  }, [activeSibling, schoolInfo, schoolId, classes]);
+
+  // Sibling's average grade reactively from db.scores (aligned to the exact released siblingSummary term/year & canonical learner IDs)
+  const gradeAverage = useLiveQuery(async () => {
+    if (!activeSibling || !siblingSummary || !(siblingSummary.isReleased || siblingSummary.is_released)) {
+      return null;
     }
+    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
+    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
+    const targetYear = resolveScoreAcademicYear(siblingSummary.academicYear, fallbackYear);
+    const targetTerm = resolveScoreTerm(siblingSummary.term, fallbackTerm);
 
-    const lKeys = [
-      String(activeSibling.id || '').trim(),
-      String(activeSibling.supabaseId || '').trim(),
-      String(activeSibling.regNumber || '').trim(),
-      String(activeSibling.enrollmentCode || '').trim()
-    ].filter(Boolean);
+    const [allScores, schoolLearners] = await Promise.all([
+      schoolId
+        ? db.scores.filter(s => String(s.schoolId || s.school_id || '') === String(schoolId)).toArray()
+        : db.scores.toArray(),
+      schoolId
+        ? db.learners.filter(l => String(l.schoolId || l.school_id || '') === String(schoolId)).toArray()
+        : Promise.resolve([activeSibling])
+    ]);
+    const canonMap = buildLearnerCanonicalMap(schoolLearners, classes || []);
 
-    const allScores = await db.scores.toArray();
     const targetScores = allScores.filter(s => {
-      const sLId = String(s.learnerId || s.learner_id || '').trim();
-      const matchLearner = lKeys.includes(sLId);
-      if (!matchLearner) return false;
-
-      if (year && s.academicYear && s.academicYear !== year) return false;
-      if (term && s.term && s.term !== term) return false;
+      if (!scoreMatchesLearner(s, activeSibling, canonMap)) return false;
+      if (!yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), targetYear)) return false;
+      if (!termsMatch(resolveScoreTerm(s.term, fallbackTerm), targetTerm)) return false;
       return true;
     });
 
-    // Fix #4: No fallback to all-time scores — only show current term data
-    if (!targetScores || targetScores.length === 0) return null;
+    if (!targetScores || targetScores.length === 0) {
+      return siblingSummary.classAverage !== undefined && siblingSummary.classAverage !== null
+        ? Number(siblingSummary.classAverage).toFixed(1)
+        : null;
+    }
 
     const validScores = targetScores.filter(s => s.totalScore !== undefined && s.totalScore !== null && !isNaN(Number(s.totalScore)) && String(s.totalScore) !== '');
-    if (validScores.length === 0) return null;
+    if (validScores.length === 0) {
+      return siblingSummary.classAverage !== undefined && siblingSummary.classAverage !== null
+        ? Number(siblingSummary.classAverage).toFixed(1)
+        : null;
+    }
 
     const sum = validScores.reduce((acc, s) => acc + Number(s.totalScore), 0);
     return (sum / validScores.length).toFixed(1);
-  }, [activeSibling, schoolInfo]);
+  }, [activeSibling, schoolInfo, siblingSummary, schoolId, classes]);
 
   // Smart Background Pull Sync (Parent Portal)
   useEffect(() => {
     return startParentSync({ parent, schoolId, activeSibling, siblings });
   }, [schoolId, activeSibling?.id, parent?.phone_number]);
-
-  // Sibling stats / academic reports
-  const siblingSummary = useLiveQuery(async () => {
-    if (!activeSibling) return null;
-    const year = schoolInfo?.currentAcademicYear || '';
-    const term = schoolInfo?.currentTerm || '';
-
-    const allSummaries = await db.reportSummaries.toArray();
-    
-    // Find summaries matching this active sibling using all candidate keys
-    const studentKeys = [
-      String(activeSibling.id || '').trim(),
-      String(activeSibling.supabaseId || '').trim(),
-      String(activeSibling.regNumber || '').trim(),
-      String(activeSibling.enrollmentCode || '').trim()
-    ].filter(Boolean);
-
-    const matched = allSummaries.filter(s => {
-      const sLId = String(s.learnerId || s.learner_id || '').trim();
-      const matchLearner = studentKeys.includes(sLId);
-      if (!matchLearner) return false;
-
-      if (year && s.academicYear && String(s.academicYear).trim().toLowerCase() !== String(year).trim().toLowerCase()) return false;
-      if (term && s.term && String(s.term).trim().toLowerCase() !== String(term).trim().toLowerCase()) return false;
-      return true;
-    });
-
-    if (matched.length > 0) {
-      // Prioritize any record where isReleased / is_released is true!
-      return matched.find(m => m.isReleased || m.is_released) || matched[0];
-    }
-
-    // No fallback — return null when current term data is not yet available
-    return null;
-  }, [activeSibling, schoolInfo]);
 
   const isReportReleased = Boolean(siblingSummary && (siblingSummary.isReleased || siblingSummary.is_released));
 

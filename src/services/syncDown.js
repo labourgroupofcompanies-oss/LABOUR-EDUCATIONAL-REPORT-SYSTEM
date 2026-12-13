@@ -23,6 +23,7 @@ import { db } from '../lib/db';
 import { supabase } from '../lib/supabase';
 import { downloadImageAsBlob } from '../utils/imageUtils';
 import { resurrectionGuard } from './resurrectionGuard';
+import { sweepUnsyncedScoresToOutbox, drainOutbox } from './syncEngine';
 import {
   normalizeTerm,
   normalizeAcademicYear,
@@ -31,7 +32,10 @@ import {
   normalizeCaScores,
   termsMatch,
   yearsMatch,
-  shouldCloudOverwriteLocal
+  shouldCloudOverwriteLocal,
+  findStrandedLocalScores,
+  buildLearnerCanonicalMap,
+  getLearnerKeySet
 } from '../utils/scoreKeyUtils';
 
 /**
@@ -218,8 +222,19 @@ async function runAdminSync(user) {
       const localClasses = await db.classes.where('schoolId').equals(schoolId).toArray();
       const remoteIds = new Set(remoteClasses.map(rc => rc.id));
       const remoteNames = new Set(remoteClasses.map(rc => rc.name?.toLowerCase().trim()));
+      const pendingClassDeleteItems = await db.outbox
+        .filter(o => o.table === 'report_classes' && o.operation === 'delete' && (o.status === 'pending' || o.status === 'processing'))
+        .toArray();
+      const pendingClassDeleteBlob = pendingClassDeleteItems.map(o => o.payload || '').join(' ');
 
-      // 1. 2-Way Purge Pass: Remove local classes that no longer exist remotely or are marked deleted
+      // Self-heal stale local tombstones: if a class is confirmed alive in Supabase with NO pending delete in outbox, clear tombstone
+      for (const rc of remoteClasses) {
+        if (resurrectionGuard.isDeleted('class', rc.id, rc.name) && !pendingClassDeleteBlob.includes(String(rc.id))) {
+          resurrectionGuard.unmarkDeleted('class', rc.id, rc.name);
+        }
+      }
+
+      // 1. 2-Way Purge Pass: Remove local classes that no longer exist remotely or have a pending delete
       for (const lc of localClasses) {
         if (resurrectionGuard.isDeleted('class', lc.id, lc.name)) {
           await db.classes.delete(lc.id);
@@ -302,8 +317,19 @@ async function runAdminSync(user) {
       const localSubjects = await db.subjects.where('schoolId').equals(schoolId).toArray();
       const remoteIds = new Set(remoteSubjects.map(rs => rs.id));
       const remoteNames = new Set(remoteSubjects.map(rs => rs.name?.toLowerCase().trim()));
+      const pendingSubDeleteItems = await db.outbox
+        .filter(o => o.table === 'report_subjects' && o.operation === 'delete' && (o.status === 'pending' || o.status === 'processing'))
+        .toArray();
+      const pendingSubDeleteBlob = pendingSubDeleteItems.map(o => o.payload || '').join(' ');
 
-      // 1. 2-Way Purge Pass: Remove local subjects that no longer exist remotely or are marked deleted
+      // Self-heal stale local tombstones when subject is confirmed alive in Supabase with no pending delete
+      for (const rs of remoteSubjects) {
+        if (resurrectionGuard.isDeleted('subject', rs.id, rs.name) && !pendingSubDeleteBlob.includes(String(rs.id))) {
+          resurrectionGuard.unmarkDeleted('subject', rs.id, rs.name);
+        }
+      }
+
+      // 1. 2-Way Purge Pass: Remove local subjects that no longer exist remotely or have a pending delete
       for (const ls of localSubjects) {
         if (resurrectionGuard.isDeleted('subject', ls.id, ls.name)) {
           await db.subjects.delete(ls.id);
@@ -369,6 +395,22 @@ async function runAdminSync(user) {
       const pendingCsOutbox = await db.outbox
         .filter(o => o.table === 'report_class_subjects' && (o.status === 'pending' || o.status === 'processing'))
         .count();
+
+      const pendingCsDeleteItems = await db.outbox
+        .filter(o => o.table === 'report_class_subjects' && o.operation === 'delete' && (o.status === 'pending' || o.status === 'processing'))
+        .toArray();
+      const pendingCsDeleteBlob = pendingCsDeleteItems.map(o => o.payload || '').join(' ');
+
+      for (const cs of classSubsData) {
+        if (
+          resurrectionGuard.isDeleted('class_subject', cs.id) &&
+          !pendingCsDeleteBlob.includes(String(cs.id)) &&
+          !pendingCsDeleteBlob.includes(String(cs.class_id)) &&
+          !pendingCsDeleteBlob.includes(String(cs.subject_id))
+        ) {
+          resurrectionGuard.unmarkDeleted('class_subject', cs.id);
+        }
+      }
 
       // Guard against empty-response RLS blips wiping all local classSubjects
       const allowRemoteAbsencePurge = csComplete && pendingCsOutbox === 0 && (classSubsData.length > 0 || existing.length <= 1);
@@ -718,13 +760,16 @@ async function runAdminSync(user) {
 
       // 4. Upsert pass — add new or update changed learners with full fields
       for (const rl of remoteLearners) {
-        // Resurrection guard
+        // Resurrection guard (self-heal stale local tombstone if learner is live in Supabase with no pending delete)
         const isPendingDelete = await db.outbox
           .filter(o => o.table === 'report_learners' && o.operation === 'delete' &&
             (o.payload.includes(rl.id) || (rl.reg_number && o.payload.includes(rl.reg_number))))
           .first();
         const inlineDeletedQueue = JSON.parse(localStorage.getItem('pending_deleted_learners') || '[]');
-        if (isPendingDelete || inlineDeletedQueue.includes(rl.id) || resurrectionGuard.isDeleted('learner', rl.id, rl.reg_number)) continue;
+        if (isPendingDelete || inlineDeletedQueue.includes(rl.id)) continue;
+        if (resurrectionGuard.isDeleted('learner', rl.id, rl.reg_number)) {
+          resurrectionGuard.unmarkDeleted('learner', rl.id, rl.reg_number);
+        }
 
         const cleanRemoteReg = rl.reg_number ? String(rl.reg_number).trim().toUpperCase() : '';
 
@@ -848,41 +893,47 @@ async function runAdminSync(user) {
 
     // Do NOT restrict by PostgREST `.in('academic_year', ...)` because legacy/unnormalized rows
     // (e.g. null academic_year, spaces "2025 / 2026", hyphens "2025-2026") would be dropped before JS normalization.
-    const { data: cloudScores, error } = await fetchAllPaginated(() =>
+    const { data: cloudScores, error, isComplete: scoresPullComplete } = await fetchAllPaginated(() =>
       supabase.from('report_scores').select('*').eq('school_id', schoolId)
     );
 
     if (cloudScores && !error) {
-      // Preload local learners & pending score outbox payloads once to avoid O(N^2) IndexedDB scans
-      const [schoolLearners, pendingScoreOutbox] = await Promise.all([
+      // Preload local learners, subjects, classes & pending score outbox payloads once to avoid O(N^2) IndexedDB scans
+      const [schoolLearners, schoolSubjects, schoolClasses, pendingScoreOutbox] = await Promise.all([
         db.learners.filter(l => String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)).toArray(),
+        db.subjects.where('schoolId').equals(schoolId).toArray(),
+        db.classes.where('schoolId').equals(schoolId).toArray(),
         db.outbox.where('status').anyOf(['pending', 'processing', 'failed']).filter(o => o.table === 'report_scores').toArray()
       ]);
 
-      const localIdByUuid = new Map();
+      const canonicalLearnerMap = buildLearnerCanonicalMap(schoolLearners, schoolClasses);
+      const allIdsByCanonicalLearner = new Map();
       for (const l of schoolLearners) {
-        if (l.supabaseId && l.id !== undefined) {
-          localIdByUuid.set(String(l.supabaseId), String(l.id));
-        }
-        if (Array.isArray(l.aliasSupabaseIds) && l.id !== undefined) {
-          for (const aid of l.aliasSupabaseIds) {
-            localIdByUuid.set(String(aid), String(l.id));
-          }
+        const keys = Array.from(getLearnerKeySet(l));
+        const canon = keys.map(k => canonicalLearnerMap.get(k)).find(Boolean);
+        if (canon) {
+          if (!allIdsByCanonicalLearner.has(canon)) allIdsByCanonicalLearner.set(canon, new Set());
+          const s = allIdsByCanonicalLearner.get(canon);
+          keys.forEach(k => s.add(k));
         }
       }
       const outboxPayloadsBlob = pendingScoreOutbox.map(o => o.payload || '').join(' ');
 
       for (const cs of cloudScores) {
         if (!cs?.learner_id || !cs?.subject_id) continue;
-        const altLocalId = localIdByUuid.get(String(cs.learner_id));
+        const csLidStr = String(cs.learner_id);
+        const canonLid = canonicalLearnerMap.get(csLidStr);
+        const candidateLearnerIds = canonLid && allIdsByCanonicalLearner.has(canonLid)
+          ? allIdsByCanonicalLearner.get(canonLid)
+          : new Set([csLidStr]);
         const cleanTerm = resolveScoreTerm(cs.term, fallbackTerm);
         const cleanYear = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
 
         const matchingLocals = await db.scores
           .where('schoolId').equals(String(schoolId))
           .filter(s =>
-            (String(s.learnerId) === String(cs.learner_id) || (altLocalId && String(s.learnerId) === altLocalId)) &&
-            Number(s.subjectId) === Number(cs.subject_id) &&
+            (String(s.learnerId) === csLidStr || candidateLearnerIds.has(String(s.learnerId))) &&
+            (String(s.subjectId) === String(cs.subject_id) || (!Number.isNaN(Number(s.subjectId)) && !Number.isNaN(Number(cs.subject_id)) && Number(s.subjectId) === Number(cs.subject_id))) &&
             termsMatch(resolveScoreTerm(s.term, fallbackTerm), cleanTerm) &&
             yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), cleanYear)
           )
@@ -924,30 +975,37 @@ async function runAdminSync(user) {
           }
         }
       }
+
+      // Auto-recover & upload stranded local teacher scores (even if previously marked synced: true)
+      if (scoresPullComplete) {
+        const allLocalSchoolScores = await db.scores.where('schoolId').equals(String(schoolId)).toArray();
+        const strandedLocalScores = findStrandedLocalScores(
+          allLocalSchoolScores,
+          cloudScores,
+          schoolLearners,
+          schoolSubjects,
+          schoolClasses
+        );
+        if (strandedLocalScores.length > 0) {
+          const falselySyncedIds = strandedLocalScores
+            .filter(s => s.synced !== false && s.id !== undefined)
+            .map(s => s.id);
+          if (falselySyncedIds.length > 0) {
+            console.log(`[SyncDown] 🔄 Recovering ${falselySyncedIds.length} stranded local score(s) missing from cloud — queueing for automatic upload...`);
+            await db.scores.where('id').anyOf(falselySyncedIds).modify({ synced: false });
+          }
+          await sweepUnsyncedScoresToOutbox(String(schoolId));
+          drainOutbox();
+        }
+      }
     }
   } catch (err) { console.error('[SyncDown] Scores sync failed:', err); }
 
-  // ── 6b. Report Summaries (Paginated Pull + Dirty Guard) ─────────────────────
+  // ── 6b. Report Summaries (Full Paginated Pull + Dirty Guard) ────────────────
   try {
-    const school = await db.schools.get(schoolId);
-    const currentYear = normalizeAcademicYear(school?.currentAcademicYear);
-    const allowedYears = [];
-
-    if (currentYear) {
-      allowedYears.push(currentYear);
-      const parts = currentYear.split('/');
-      if (parts.length === 2 && !Number.isNaN(parseInt(parts[0], 10)) && !Number.isNaN(parseInt(parts[1], 10))) {
-        allowedYears.push(`${parseInt(parts[0], 10) - 1}/${parseInt(parts[1], 10) - 1}`);
-      }
-    }
-
-    const { data: cloudSummaries, error } = await fetchAllPaginated(() => {
-      let q = supabase.from('report_summaries').select('*').eq('school_id', schoolId);
-      if (allowedYears.length > 0) {
-        q = q.in('academic_year', allowedYears);
-      }
-      return q;
-    });
+    const { data: cloudSummaries, error } = await fetchAllPaginated(() =>
+      supabase.from('report_summaries').select('*').eq('school_id', schoolId)
+    );
 
     if (cloudSummaries && !error) {
       for (const rs of cloudSummaries) {
@@ -1278,6 +1336,7 @@ async function runParentSync({ parent, schoolId, activeSibling, siblings }) {
           regNumber: rl.reg_number,
           fullName: rl.full_name,
           gender: rl.gender,
+          ghanaianLanguage: rl.ghanaian_language || local?.ghanaianLanguage || 'twi',
           currentClassId: rl.class_id,
           photoUrl: rl.photo_url,
           guardianName: rl.guardian_name,
@@ -1287,13 +1346,14 @@ async function runParentSync({ parent, schoolId, activeSibling, siblings }) {
           guardianProfession: rl.guardian_profession,
           guardianLocation: rl.guardian_location,
           supabaseId: rl.id,
+          aliasSupabaseIds: Array.from(new Set([rl.id, ...(local?.aliasSupabaseIds || [])].filter(Boolean))),
           synced: true,
-          status: 'Active'
+          status: rl.status || local?.status || 'Active'
         };
 
         if (!local) {
           await db.learners.add(entry);
-        } else if (hasChanged(local, entry, ['fullName', 'currentClassId', 'photoUrl', 'guardianName', 'guardianContact1', 'guardianContact2'])) {
+        } else if (hasChanged(local, entry, ['fullName', 'currentClassId', 'photoUrl', 'guardianName', 'guardianContact1', 'guardianContact2', 'ghanaianLanguage', 'status'])) {
           await db.learners.update(local.id, entry);
         }
       }
@@ -1308,20 +1368,26 @@ async function runParentSync({ parent, schoolId, activeSibling, siblings }) {
       .rpc('get_summaries_by_guardian_contact', { p_contact: parent.phone_number });
 
     if (remoteSummaries && !error) {
+      const parentSchool = await db.schools.get(schoolId).catch(() => null);
+      const sumFallbackTerm = normalizeTerm(parentSchool?.currentTerm) || 'Term 1';
+      const sumFallbackYear = normalizeAcademicYear(parentSchool?.currentAcademicYear) || '2025/2026';
       for (const rs of remoteSummaries) {
+        const cleanTerm = resolveScoreTerm(rs.term, sumFallbackTerm);
+        const cleanYear = resolveScoreAcademicYear(rs.academic_year, sumFallbackYear);
         const allLocalSummaries = await db.reportSummaries.toArray();
         const existing = allLocalSummaries.find(s =>
           (s.supabaseId === rs.id || s.learnerId === rs.learner_id || String(s.learnerId) === String(rs.learner_id)) &&
-          String(s.academicYear || '').trim().toLowerCase() === String(rs.academic_year || '').trim().toLowerCase() &&
-          String(s.term || '').trim().toLowerCase() === String(rs.term || '').trim().toLowerCase()
+          yearsMatch(resolveScoreAcademicYear(s.academicYear, sumFallbackYear), cleanYear) &&
+          termsMatch(resolveScoreTerm(s.term, sumFallbackTerm), cleanTerm)
         );
 
         const entry = {
           schoolId: rs.school_id, learnerId: rs.learner_id, classId: rs.class_id,
-          academicYear: rs.academic_year, term: rs.term,
+          academicYear: cleanYear, term: cleanTerm,
           attendancePresent: rs.attendance_present, attendanceTotal: rs.attendance_total,
-          conduct: rs.conduct, attitude: rs.attitude,
-          teacherRemark: rs.teacher_remark, headteacherRemark: rs.headteacher_remark,
+          conduct: rs.conduct, attitude: rs.attitude, interest: rs.interest || existing?.interest || '',
+          teacherRemark: rs.teacher_remark, classTeacherRemark: rs.teacher_remark,
+          headteacherRemark: rs.headteacher_remark, headTeacherRemark: rs.headteacher_remark,
           promotedTo: rs.promoted_to, nextTermBegins: rs.next_term_begins,
           feesOwed: rs.fees_owed, nextTermBill: rs.next_term_bill,
           isReleased: rs.is_released || false,
@@ -1351,23 +1417,28 @@ async function runParentSync({ parent, schoolId, activeSibling, siblings }) {
       .rpc('get_scores_by_guardian_contact', { p_contact: parent.phone_number });
 
     if (remoteScores && !error) {
+      const parentSchool = await db.schools.get(schoolId).catch(() => null);
+      const pFallbackTerm = normalizeTerm(parentSchool?.currentTerm) || 'Term 1';
+      const pFallbackYear = normalizeAcademicYear(parentSchool?.currentAcademicYear) || '2025/2026';
       for (const cs of remoteScores) {
+        const cleanTerm = resolveScoreTerm(cs.term, pFallbackTerm);
+        const cleanYear = resolveScoreAcademicYear(cs.academic_year, pFallbackYear);
         const existing = await db.scores
           .where('learnerId').equals(cs.learner_id)
           .filter(s =>
-            Number(s.subjectId) === Number(cs.subject_id) &&
-            termsMatch(s.term, cs.term) &&
-            yearsMatch(s.academicYear, cs.academic_year)
+            (String(s.subjectId) === String(cs.subject_id) || (!Number.isNaN(Number(s.subjectId)) && !Number.isNaN(Number(cs.subject_id)) && Number(s.subjectId) === Number(cs.subject_id))) &&
+            termsMatch(resolveScoreTerm(s.term, pFallbackTerm), cleanTerm) &&
+            yearsMatch(resolveScoreAcademicYear(s.academicYear, pFallbackYear), cleanYear)
           )
           .first();
 
         const entry = {
           learnerId: cs.learner_id, schoolId: cs.school_id, classId: cs.class_id, subjectId: cs.subject_id,
-          caScores: cs.ca_scores || [], examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+          caScores: normalizeCaScores(cs.ca_scores), examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
           classScore: cs.class_score ?? 0, totalScore: cs.total_score ?? 0,
           grade: cs.grade || '', remark: cs.remark || '',
           isSubmitted: cs.is_submitted || false, termId: null,
-          term: normalizeTerm(cs.term), academicYear: normalizeAcademicYear(cs.academic_year),
+          term: cleanTerm, academicYear: cleanYear,
           updatedAt: cs.updated_at, synced: true
         };
 

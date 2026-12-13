@@ -15,9 +15,12 @@ import {
   normalizeAcademicYear,
   resolveScoreTerm,
   resolveScoreAcademicYear,
+  normalizeCaScores,
   getSiblingClassIds,
   getSiblingSubjectIds,
+  buildLearnerCanonicalMap,
   buildSubjectCanonicalMap,
+  dedupeLearnersByCanonical,
   scoreRecordHasMarks,
   termsMatch,
   yearsMatch,
@@ -26,6 +29,12 @@ import {
   resolveScoreCardNumbers,
   toEpochMs
 } from '../../utils/scoreKeyUtils';
+
+const DEFAULT_CA_BREAKDOWN = [
+  { id: 'tests', label: 'Class Tests', count: 2, maxScore: 15, enabled: true },
+  { id: 'assignments', label: 'Group work', count: 2, maxScore: 10, enabled: true },
+  { id: 'projects', label: 'Project Work', count: 1, maxScore: 10, enabled: true }
+];
 
 const DEFAULT_GRADING_SCALE = [
   { min: 80, max: 100, grade: '1', remark: 'HIGHEST' },
@@ -112,7 +121,7 @@ const ParentReportView = () => {
         learner.learnerId ? Number(learner.learnerId) : null
       ].filter(Boolean)));
 
-      // 2. Fetch all dependencies in parallel
+      // 2. Fetch all dependencies in parallel (pulling full school scores/learners/summaries so duplicate learner UUIDs resolve cleanly)
       const [
         school,
         settings,
@@ -121,7 +130,7 @@ const ParentReportView = () => {
         allSubjs,
         scoresList,
         summariesList,
-        learnersInClass
+        schoolLearners
       ] = await Promise.all([
         schoolId ? db.schools.get(schoolId) : null,
         (async () => {
@@ -134,10 +143,25 @@ const ParentReportView = () => {
         schoolId ? db.classes.where('schoolId').equals(schoolId).toArray() : [],
         schoolId ? db.classSubjects.where('schoolId').equals(schoolId).toArray() : [],
         schoolId ? db.subjects.where('schoolId').equals(schoolId).toArray() : [],
-        db.scores.where('learnerId').anyOf(siblingKeys).toArray(),
-        db.reportSummaries.where('learnerId').anyOf(siblingKeys).toArray(),
-        currentClassId ? db.learners.filter(l => (String(l.schoolId) === String(schoolId) || String(l.school_id || '') === String(schoolId)) && Number(l.currentClassId) === Number(currentClassId)).toArray() : []
+        schoolId
+          ? db.scores.filter(s => String(s.schoolId || s.school_id || '') === String(schoolId) || siblingKeys.includes(s.learnerId) || siblingKeys.includes(String(s.learnerId))).toArray()
+          : db.scores.where('learnerId').anyOf(siblingKeys).toArray(),
+        schoolId
+          ? db.reportSummaries.filter(r => String(r.schoolId || r.school_id || '') === String(schoolId) || siblingKeys.includes(r.learnerId) || siblingKeys.includes(String(r.learnerId))).toArray()
+          : db.reportSummaries.where('learnerId').anyOf(siblingKeys).toArray(),
+        schoolId
+          ? db.learners.filter(l => String(l.schoolId || l.school_id || '') === String(schoolId)).toArray()
+          : [learner]
       ]);
+
+      const siblingClassIds = currentClassId ? getSiblingClassIds(allClasses || [], currentClassId) : new Set();
+      const learnersInClass = currentClassId
+        ? dedupeLearnersByCanonical(
+            (schoolLearners || []).filter(l => l.currentClassId !== undefined && l.currentClassId !== null && siblingClassIds.has(String(l.currentClassId))),
+            allClasses || [],
+            siblingClassIds
+          )
+        : [];
 
       return {
         activeLearner: learner,
@@ -148,7 +172,8 @@ const ParentReportView = () => {
         subjects: allSubjs,
         allScores: scoresList,
         reportSummaries: summariesList,
-        classLearners: learnersInClass
+        classLearners: learnersInClass,
+        schoolLearners
       };
     } catch (err) {
       console.error('[ParentReportView useLiveQuery Error]', err);
@@ -165,51 +190,126 @@ const ParentReportView = () => {
   const allScores = viewData?.allScores;
   const reportSummaries = viewData?.reportSummaries;
   const classLearners = viewData?.classLearners;
+  const schoolLearners = viewData?.schoolLearners;
+
+  const canonicalLearnerMap = useMemo(
+    () => buildLearnerCanonicalMap(schoolLearners || (activeLearner ? [activeLearner] : []), classes || []),
+    [schoolLearners, activeLearner, classes]
+  );
+
+  const effectiveSettings = useMemo(() => {
+    const activeCols = Array.isArray(schoolSettings?.caBreakdown)
+      ? schoolSettings.caBreakdown.reduce((sum, comp) => sum + Math.max(0, parseInt(comp?.count, 10) || 0), 0)
+      : 0;
+    if (schoolSettings && activeCols > 0) return schoolSettings;
+    return {
+      caWeight: schoolSettings?.caWeight ?? 30,
+      examWeight: schoolSettings?.examWeight ?? 70,
+      caModel: schoolSettings?.caModel || 'simple_mean',
+      caBestNCount: schoolSettings?.caBestNCount || '',
+      caBreakdown: DEFAULT_CA_BREAKDOWN,
+      gradingScale: schoolSettings?.gradingScale?.length > 0 ? schoolSettings.gradingScale : DEFAULT_GRADING_SCALE,
+      ...(schoolSettings?.beceBest6Enabled !== undefined ? { beceBest6Enabled: schoolSettings.beceBest6Enabled } : {})
+    };
+  }, [schoolSettings]);
 
   const [selectedTerm, setSelectedTerm] = useState('');
   const [selectedYear, setSelectedYear] = useState('');
+  const periodInitRef = React.useRef(false);
 
-  // Online fallback: refresh released scores directly via secure parent RPC if online
+  // Online fallback: refresh released summaries & scores directly via secure parent RPCs if online
   React.useEffect(() => {
     if (!navigator.onLine || !parent?.phone_number) return;
     let cancelled = false;
     (async () => {
       try {
-        const { data: remoteScores, error } = await supabase
-          .rpc('get_scores_by_guardian_contact', { p_contact: parent.phone_number });
-        if (cancelled || error || !Array.isArray(remoteScores)) return;
-        for (const cs of remoteScores) {
-          if (!cs?.learner_id || !cs?.subject_id) continue;
-          const existing = await db.scores
-            .where('learnerId').equals(cs.learner_id)
-            .filter(s =>
-              Number(s.subjectId) === Number(cs.subject_id) &&
-              termsMatch(s.term, cs.term) &&
-              yearsMatch(s.academicYear, cs.academic_year)
-            )
-            .first();
-          const entry = {
-            learnerId: cs.learner_id,
-            schoolId: cs.school_id,
-            classId: cs.class_id,
-            subjectId: cs.subject_id,
-            caScores: cs.ca_scores || [],
-            examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
-            classScore: cs.class_score ?? 0,
-            totalScore: cs.total_score ?? 0,
-            grade: cs.grade || '',
-            remark: cs.remark || '',
-            isSubmitted: cs.is_submitted || false,
-            termId: null,
-            term: normalizeTerm(cs.term),
-            academicYear: normalizeAcademicYear(cs.academic_year),
-            updatedAt: cs.updated_at,
-            synced: true
-          };
-          if (!existing) {
-            await db.scores.add(entry);
-          } else if (existing.synced !== false) {
-            await db.scores.update(existing.id, entry);
+        const [{ data: remoteScores, error: scoreErr }, { data: remoteSummaries, error: sumErr }] = await Promise.all([
+          supabase.rpc('get_scores_by_guardian_contact', { p_contact: parent.phone_number }),
+          supabase.rpc('get_summaries_by_guardian_contact', { p_contact: parent.phone_number })
+        ]);
+        if (cancelled) return;
+        const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
+        const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
+
+        if (!sumErr && Array.isArray(remoteSummaries)) {
+          const allLocalSums = await db.reportSummaries.toArray();
+          for (const rs of remoteSummaries) {
+            if (!rs?.learner_id) continue;
+            const cleanT = resolveScoreTerm(rs.term, fallbackTerm);
+            const cleanY = resolveScoreAcademicYear(rs.academic_year, fallbackYear);
+            const existing = allLocalSums.find(s =>
+              (s.supabaseId === rs.id || String(s.learnerId) === String(rs.learner_id)) &&
+              yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), cleanY) &&
+              termsMatch(resolveScoreTerm(s.term, fallbackTerm), cleanT)
+            );
+            const sumEntry = {
+              ...(existing || {}),
+              schoolId: rs.school_id,
+              learnerId: rs.learner_id,
+              classId: rs.class_id,
+              academicYear: cleanY,
+              term: cleanT,
+              attendancePresent: rs.attendance_present,
+              attendanceTotal: rs.attendance_total,
+              conduct: rs.conduct,
+              attitude: rs.attitude,
+              teacherRemark: rs.teacher_remark,
+              headteacherRemark: rs.headteacher_remark,
+              promotedTo: rs.promoted_to,
+              nextTermBegins: rs.next_term_begins,
+              feesOwed: rs.fees_owed,
+              nextTermBill: rs.next_term_bill,
+              isReleased: Boolean(rs.is_released),
+              classAverage: rs.class_average ?? existing?.classAverage ?? null,
+              classRank: rs.class_rank ?? existing?.classRank ?? null,
+              totalGraded: rs.total_graded ?? existing?.totalGraded ?? 0,
+              synced: true,
+              supabaseId: rs.id
+            };
+            if (!existing) {
+              await db.reportSummaries.add(sumEntry);
+            } else if (existing.synced !== false) {
+              await db.reportSummaries.update(existing.id, sumEntry);
+            }
+          }
+        }
+
+        if (!scoreErr && Array.isArray(remoteScores)) {
+          for (const cs of remoteScores) {
+            if (!cs?.learner_id || !cs?.subject_id) continue;
+            const cleanT = resolveScoreTerm(cs.term, fallbackTerm);
+            const cleanY = resolveScoreAcademicYear(cs.academic_year, fallbackYear);
+            const existing = await db.scores
+              .where('learnerId').equals(cs.learner_id)
+              .filter(s =>
+                (String(s.subjectId) === String(cs.subject_id) || (!Number.isNaN(Number(s.subjectId)) && !Number.isNaN(Number(cs.subject_id)) && Number(s.subjectId) === Number(cs.subject_id))) &&
+                termsMatch(resolveScoreTerm(s.term, fallbackTerm), cleanT) &&
+                yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), cleanY)
+              )
+              .first();
+            const entry = {
+              learnerId: cs.learner_id,
+              schoolId: cs.school_id,
+              classId: cs.class_id,
+              subjectId: cs.subject_id,
+              caScores: normalizeCaScores(cs.ca_scores),
+              examScore: cs.exam_score !== null && cs.exam_score !== undefined ? cs.exam_score : '',
+              classScore: cs.class_score ?? 0,
+              totalScore: cs.total_score ?? 0,
+              grade: cs.grade || '',
+              remark: cs.remark || '',
+              isSubmitted: cs.is_submitted || false,
+              termId: null,
+              term: cleanT,
+              academicYear: cleanY,
+              updatedAt: cs.updated_at,
+              synced: true
+            };
+            if (!existing) {
+              await db.scores.add(entry);
+            } else if (existing.synced !== false) {
+              await db.scores.update(existing.id, entry);
+            }
           }
         }
       } catch (err) {
@@ -217,63 +317,70 @@ const ParentReportView = () => {
       }
     })();
     return () => { cancelled = true; };
-  }, [parent?.phone_number, learnerId]);
+  }, [parent?.phone_number, learnerId, schoolInfo?.currentTerm, schoolInfo?.currentAcademicYear]);
 
   const learnerSummaries = useMemo(() => {
     if (!activeLearner || !reportSummaries) return [];
-    return reportSummaries.filter(s =>
-      (s.learnerId === activeLearner.id || s.learnerId === String(activeLearner.id) || (activeLearner.supabaseId && s.learnerId === activeLearner.supabaseId))
-    );
-  }, [activeLearner, reportSummaries]);
+    return reportSummaries.filter(s => scoreMatchesLearner(s, activeLearner, canonicalLearnerMap));
+  }, [activeLearner, reportSummaries, canonicalLearnerMap]);
 
   const availableYears = useMemo(() => {
     const years = new Set();
     if (schoolInfo?.currentAcademicYear) {
-      years.add(schoolInfo.currentAcademicYear);
+      years.add(normalizeAcademicYear(schoolInfo.currentAcademicYear));
     }
     learnerSummaries.forEach(s => {
-      if (s.academicYear) years.add(s.academicYear);
+      if (s.academicYear) years.add(normalizeAcademicYear(s.academicYear));
     });
-    return Array.from(years).sort().reverse();
-  }, [learnerSummaries, schoolInfo]);
+    (allScores || []).forEach(sc => {
+      if (activeLearner && scoreMatchesLearner(sc, activeLearner, canonicalLearnerMap)) {
+        const y = normalizeAcademicYear(sc.academicYear || sc.academic_year);
+        if (y) years.add(y);
+      }
+    });
+    return Array.from(years).filter(Boolean).sort().reverse();
+  }, [learnerSummaries, allScores, activeLearner, canonicalLearnerMap, schoolInfo]);
 
-  // Auto-init select criteria based on school term / available years
+  // Auto-initialize selectedYear & selectedTerm to the school's current period IF released,
+  // otherwise immediately align to the latest released report summary so an unlocked report card
+  // NEVER queries scores from an unreleased term!
   React.useEffect(() => {
-    if (schoolInfo) {
-      if (!selectedTerm) setSelectedTerm(schoolInfo.currentTerm || 'Term 1');
+    if (periodInitRef.current) return;
+    if (!activeLearner || (!schoolInfo && !learnerSummaries.length)) return;
+
+    const curTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
+    const curYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || availableYears[0] || '2025/2026';
+
+    const releasedSummaries = learnerSummaries.filter(s => Boolean(s.isReleased || s.is_released));
+    const hasCurrentReleased = releasedSummaries.some(
+      s => yearsMatch(s.academicYear, curYear) && termsMatch(s.term, curTerm)
+    );
+
+    if (hasCurrentReleased || releasedSummaries.length === 0) {
+      setSelectedYear(curYear);
+      setSelectedTerm(curTerm);
     } else {
-      if (!selectedTerm) setSelectedTerm('Term 1');
+      const sortedReleased = [...releasedSummaries].sort((a, b) => {
+        const ya = normalizeAcademicYear(a.academicYear);
+        const yb = normalizeAcademicYear(b.academicYear);
+        if (ya !== yb) return yb.localeCompare(ya);
+        return String(b.term || '').localeCompare(String(a.term || ''));
+      });
+      setSelectedYear(normalizeAcademicYear(sortedReleased[0].academicYear) || curYear);
+      setSelectedTerm(normalizeTerm(sortedReleased[0].term) || curTerm);
     }
-  }, [schoolInfo, selectedTerm]);
-
-  React.useEffect(() => {
-    if (availableYears.length > 0 && !selectedYear) {
-      setSelectedYear(availableYears[0]);
-    } else if (schoolInfo && !selectedYear) {
-      setSelectedYear(schoolInfo.currentAcademicYear || '');
-    }
-  }, [availableYears, schoolInfo, selectedYear]);
+    periodInitRef.current = true;
+  }, [activeLearner, schoolInfo, learnerSummaries, availableYears]);
 
   const gradingScale = useMemo(() => {
-    if (schoolSettings?.gradingScale?.length > 0) return schoolSettings.gradingScale;
+    if (effectiveSettings?.gradingScale?.length > 0) return effectiveSettings.gradingScale;
     return DEFAULT_GRADING_SCALE;
-  }, [schoolSettings]);
+  }, [effectiveSettings]);
 
   const activeSummary = useMemo(() => {
-    if (!activeLearner || !reportSummaries || reportSummaries.length === 0) return null;
-    
-    const studentKeys = [
-      String(activeLearner.id || '').trim(),
-      String(activeLearner.supabaseId || '').trim(),
-      String(activeLearner.regNumber || '').trim(),
-      String(activeLearner.enrollmentCode || '').trim()
-    ].filter(Boolean);
+    if (!activeLearner || !learnerSummaries || learnerSummaries.length === 0) return null;
 
-    const matched = reportSummaries.filter(s => {
-      const sLId = String(s.learnerId || s.learner_id || '').trim();
-      const matchLearner = studentKeys.includes(sLId);
-      if (!matchLearner) return false;
-
+    const matched = learnerSummaries.filter(s => {
       if (selectedYear && s.academicYear && !yearsMatch(s.academicYear, selectedYear)) return false;
       if (selectedTerm && s.term && !termsMatch(s.term, selectedTerm)) return false;
       return true;
@@ -283,43 +390,41 @@ const ParentReportView = () => {
       return matched.find(m => m.isReleased || m.is_released) || matched[0];
     }
 
-    const fallbackMatched = reportSummaries.filter(s => studentKeys.includes(String(s.learnerId || s.learner_id || '').trim()));
-    return fallbackMatched.find(m => m.isReleased || m.is_released) || fallbackMatched[0] || null;
-  }, [activeLearner, reportSummaries, selectedYear, selectedTerm]);
+    // Strict period match only once user has explicitly chosen a year & term (never unlock Term 2 using Term 1's summary with Term 2's blank scores!)
+    if (selectedYear && selectedTerm) {
+      return null;
+    }
+
+    return learnerSummaries.find(m => m.isReleased || m.is_released) || learnerSummaries[0] || null;
+  }, [activeLearner, learnerSummaries, selectedYear, selectedTerm]);
 
   const isReportReleased = useMemo(() => {
-    if (activeSummary && (activeSummary.isReleased || activeSummary.is_released)) return true;
-    if (reportSummaries && activeLearner) {
-      const studentKeys = [
-        String(activeLearner.id || '').trim(),
-        String(activeLearner.supabaseId || '').trim(),
-        String(activeLearner.regNumber || '').trim()
-      ].filter(Boolean);
-      return reportSummaries.some(s => studentKeys.includes(String(s.learnerId || s.learner_id || '').trim()) && (s.isReleased || s.is_released));
-    }
-    return false;
-  }, [activeSummary, reportSummaries, activeLearner]);
+    return Boolean(activeSummary && (activeSummary.isReleased || activeSummary.is_released));
+  }, [activeSummary]);
 
   const currentClass = useMemo(() => {
     if (!activeLearner || !classes) return null;
-    const classId = activeSummary ? Number(activeSummary.classId) : activeLearner.currentClassId;
-    return classes.find(c => c.id === classId);
+    const classId = activeSummary?.classId ? activeSummary.classId : activeLearner.currentClassId;
+    return classes.find(c => String(c.id) === String(classId) || (!Number.isNaN(Number(c.id)) && Number(c.id) === Number(classId)));
   }, [activeLearner, classes, activeSummary]);
 
-  // Collect deduplicated learner scores for selected term & year (resilient across promotions / classId drift / duplicate subject IDs)
+  const effectiveTerm = activeSummary?.term ? normalizeTerm(activeSummary.term) : selectedTerm;
+  const effectiveYear = activeSummary?.academicYear ? normalizeAcademicYear(activeSummary.academicYear) : selectedYear;
+
+  // Collect deduplicated learner scores for effective term & year (resilient across duplicate learner UUIDs, promotions, classId drift, & duplicate subject IDs)
   const learnerTermScores = useMemo(() => {
-    if (!activeLearner || !allScores || !selectedTerm || !selectedYear) return [];
-    const targetClassId = activeSummary ? Number(activeSummary.classId) : Number(activeLearner.currentClassId);
+    if (!activeLearner || !allScores || !effectiveTerm || !effectiveYear) return [];
+    const targetClassId = activeSummary?.classId ? activeSummary.classId : activeLearner.currentClassId;
     const siblingClassIds = getSiblingClassIds(classes || [], targetClassId);
     const canonicalSubjectMap = buildSubjectCanonicalMap(subjects || []);
-    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || 'Term 1';
-    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || '2025/2026';
+    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || effectiveTerm || 'Term 1';
+    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || effectiveYear || '2025/2026';
     const bySubject = new Map();
 
     for (const s of allScores) {
-      if (!scoreMatchesLearner(s, activeLearner)) continue;
-      if (!termsMatch(resolveScoreTerm(s.term, fallbackTerm), selectedTerm) ||
-          !yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), selectedYear)) continue;
+      if (!scoreMatchesLearner(s, activeLearner, canonicalLearnerMap)) continue;
+      if (!termsMatch(resolveScoreTerm(s.term, fallbackTerm), effectiveTerm) ||
+          !yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), effectiveYear)) continue;
       const rawSub = s.subjectId ?? s.subject_id;
       if (rawSub === undefined || rawSub === null || rawSub === '') continue;
       const rawSubStr = !Number.isNaN(Number(rawSub)) ? String(Number(rawSub)) : String(rawSub);
@@ -346,29 +451,38 @@ const ParentReportView = () => {
       }
     }
     return Array.from(bySubject.values());
-  }, [activeLearner, allScores, selectedTerm, selectedYear, activeSummary, classes, subjects, schoolInfo?.currentTerm, schoolInfo?.currentAcademicYear]);
+  }, [activeLearner, allScores, effectiveTerm, effectiveYear, activeSummary, classes, subjects, canonicalLearnerMap, schoolInfo?.currentTerm, schoolInfo?.currentAcademicYear]);
 
   const classSubjectList = useMemo(() => {
     if (!activeLearner) return [];
-    const classId = activeSummary ? Number(activeSummary.classId) : activeLearner.currentClassId;
+    const classId = activeSummary?.classId ? activeSummary.classId : activeLearner.currentClassId;
     return resolveEffectiveSubjectList(classSubjects || [], subjects || [], classId, learnerTermScores, classes || []);
   }, [activeLearner, classSubjects, subjects, classes, activeSummary, learnerTermScores]);
 
   // Filter learner scores for term/year
   const learnerGrades = useMemo(() => {
-    if (!activeLearner || !classSubjectList.length || !selectedTerm || !selectedYear) return [];
+    if (!activeLearner || !classSubjectList.length || !effectiveTerm || !effectiveYear) return [];
     const scoredSubIds = new Set(learnerTermScores.map(s => String(s.subjectId ?? s.subject_id ?? '')).filter(Boolean));
     const filteredSubjects = filterSubjectsForLearner(classSubjectList, activeLearner, scoredSubIds);
+    const canonicalSubjectMap = buildSubjectCanonicalMap(subjects || []);
     const gradingHelpers = { calculateCaTotal, calculateExamTotal, calculateTotal, getGrade };
 
     return filteredSubjects.map(subj => {
       const subjIdSet = new Set([
         String(subj.id),
+        ...(subj.supabaseId ? [String(subj.supabaseId)] : []),
         ...(Array.isArray(subj.aliasIds) ? subj.aliasIds.map(String) : []),
         ...Array.from(getSiblingSubjectIds(subjects || [], subj.id))
       ]);
-      const rec = learnerTermScores.find(s => subjIdSet.has(String(s.subjectId ?? s.subject_id ?? '')));
-      const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, schoolSettings, gradingScale, gradingHelpers);
+      const targetCanon = canonicalSubjectMap.get(String(subj.id)) ||
+        (subj.name ? `subj:${String(subj.name).trim().toLowerCase().replace(/\s+/g, ' ')}` : '');
+      const rec = learnerTermScores.find(s => {
+        const sSub = String(s.subjectId ?? s.subject_id ?? '');
+        if (subjIdSet.has(sSub)) return true;
+        const sCanon = canonicalSubjectMap.get(sSub) || (!Number.isNaN(Number(sSub)) ? canonicalSubjectMap.get(String(Number(sSub))) : '');
+        return Boolean(targetCanon && sCanon && targetCanon === sCanon);
+      });
+      const { ca, exam, total, grade, remark } = resolveScoreCardNumbers(rec, effectiveSettings, gradingScale, gradingHelpers);
 
       return {
         subjectName: formatSubjectNameForLearner(subj.name, activeLearner),
@@ -379,7 +493,7 @@ const ParentReportView = () => {
         remark: total !== null ? remark : '—'
       };
     });
-  }, [activeLearner, classSubjectList, subjects, learnerTermScores, selectedTerm, selectedYear, gradingScale, schoolSettings]);
+  }, [activeLearner, classSubjectList, subjects, learnerTermScores, effectiveTerm, effectiveYear, gradingScale, effectiveSettings]);
 
   const stats = useMemo(() => {
     const scoredGrades = (learnerGrades || []).filter(g => g.total !== null && g.total !== undefined && !Number.isNaN(Number(g.total)));
@@ -411,17 +525,19 @@ const ParentReportView = () => {
       };
     }
 
-    if (!classLearners || !classLearners.length || !allScores || !selectedTerm || !selectedYear || !activeLearner) {
+    if (!classLearners || !classLearners.length || !allScores || !effectiveTerm || !effectiveYear || !activeLearner) {
       return { avg: liveAvg, rank: activeSummary?.classRank ?? null, totalGraded: activeSummary?.totalGraded || 0 };
     }
 
     // Dynamic fallback across available scores
+    const fallbackTerm = normalizeTerm(schoolInfo?.currentTerm) || effectiveTerm || 'Term 1';
+    const fallbackYear = normalizeAcademicYear(schoolInfo?.currentAcademicYear) || effectiveYear || '2025/2026';
     const averagesMap = {};
     classLearners.forEach(l => {
       const ls = allScores.filter(s =>
-        scoreMatchesLearner(s, l) &&
-        termsMatch(s.term, selectedTerm) &&
-        yearsMatch(s.academicYear, selectedYear)
+        scoreMatchesLearner(s, l, canonicalLearnerMap) &&
+        termsMatch(resolveScoreTerm(s.term, fallbackTerm), effectiveTerm) &&
+        yearsMatch(resolveScoreAcademicYear(s.academicYear, fallbackYear), effectiveYear)
       );
       if (!ls.length) {
         averagesMap[l.id] = null;
@@ -430,7 +546,7 @@ const ParentReportView = () => {
       averagesMap[l.id] = parseFloat((ls.reduce((sum, s) => sum + (Number(s.totalScore) || 0), 0) / ls.length).toFixed(2));
     });
 
-    const activeAvg = averagesMap[activeLearner.id];
+    const activeAvg = averagesMap[activeLearner.id] ?? liveAvg;
     
     const validScores = Object.entries(averagesMap)
       .filter(([, val]) => val !== null)
@@ -443,10 +559,10 @@ const ParentReportView = () => {
 
     return {
       avg: activeAvg,
-      rank: rankings[activeLearner.id] || null,
-      totalGraded: validScores.length
+      rank: rankings[activeLearner.id] || activeSummary?.classRank || null,
+      totalGraded: validScores.length || activeSummary?.totalGraded || 0
     };
-  }, [classLearners, allScores, selectedTerm, selectedYear, activeLearner, activeSummary]);
+  }, [classLearners, allScores, effectiveTerm, effectiveYear, activeLearner, activeSummary, canonicalLearnerMap, learnerGrades, learnerTermScores, schoolInfo?.currentTerm, schoolInfo?.currentAcademicYear]);
 
   // Attendance rate math
   const attendancePercent = useMemo(() => {

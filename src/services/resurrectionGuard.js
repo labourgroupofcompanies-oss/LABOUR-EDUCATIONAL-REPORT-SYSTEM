@@ -152,9 +152,14 @@ class ResurrectionGuard {
       if (strAltId) set.delete(strAltId);
     }
 
-    const records = this._getAllRecords().filter(r => 
-      !(String(r.type).toLowerCase() === normType && (String(r.id) === strId || (strAltId && String(r.id) === strAltId)))
-    );
+    const records = this._getAllRecords().filter(r => {
+      if (String(r.type).toLowerCase() !== normType) return true;
+      const rId = String(r.id ?? '');
+      const rAlt = r.altId ? String(r.altId) : '';
+      if (rId === strId || rAlt === strId) return false;
+      if (strAltId && (rId === strAltId || rAlt === strAltId)) return false;
+      return true;
+    });
     this._saveToStorage(records);
   }
 

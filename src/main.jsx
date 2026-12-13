@@ -294,12 +294,30 @@ if (typeof window !== 'undefined') {
 // Global button click micro-interaction & processing animation processor
 if (typeof window !== 'undefined') {
   // Inform new Service Workers that this client supports the interactive "Update Available" prompt
+  // and self-heal the app-shell cache if an older build previously cleared `workbox-precache`
   if ('serviceWorker' in navigator) {
     navigator.serviceWorker.addEventListener('message', (event) => {
       if (event.data && event.data.type === 'SW_CHECK_PROMPT_SUPPORT') {
         event.ports?.[0]?.postMessage({ promptSupported: true });
       }
     });
+
+    if (navigator.onLine && 'caches' in window) {
+      (async () => {
+        try {
+          const precacheMatch = await window.caches.match('/index.html', { ignoreSearch: true });
+          if (!precacheMatch) {
+            const res = await fetch('/index.html', { cache: 'no-cache' });
+            if (res && res.ok) {
+              const shellCache = await window.caches.open('labour-edu-app-shell-v1');
+              await shellCache.put('/index.html', res.clone());
+            }
+          }
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg) reg.update().catch(() => {});
+        } catch (_) {}
+      })();
+    }
   }
 
   document.addEventListener('click', (e) => {

@@ -10,8 +10,11 @@
  * @returns {number} The computed and scaled CA score.
  */
 export const calculateCaTotal = (caScores = [], settings) => {
-  if (!settings || !settings.caBreakdown || !caScores.length) return 0;
-  
+  if (!settings || !settings.caBreakdown || !Array.isArray(caScores) || !caScores.length) return 0;
+
+  const caWeightNum = Number(settings?.caWeight);
+  const effectiveCaWeight = Number.isFinite(caWeightNum) && caWeightNum > 0 ? caWeightNum : 30;
+
   // Use strictly the active breakdown (ignore enabled flag, filter by count > 0)
   const activeBreakdown = Array.isArray(settings.caBreakdown) ? settings.caBreakdown : [];
   const enabledComponents = activeBreakdown.filter(c => c && Number(c.count) > 0);
@@ -20,25 +23,37 @@ export const calculateCaTotal = (caScores = [], settings) => {
   const columns = [];
   enabledComponents.forEach(component => {
     const count = Number(component.count) || 0;
+    const maxVal = Number(component.maxScore);
     for (let i = 0; i < count; i++) {
       columns.push({
         componentId: component.id,
-        maxScore: component.maxScore || 100
+        maxScore: Number.isFinite(maxVal) && maxVal > 0 ? maxVal : 100
       });
     }
   });
 
-  // Map entered scores to their respective columns
+  // Map entered scores to their respective columns (preserving overflow legacy entries if breakdown shrank)
   const items = [];
   caScores.forEach((score, index) => {
+    if (score === '' || score === null || score === undefined) return;
     const raw = parseFloat(score);
-    if (!isNaN(raw) && columns[index]) {
-      items.push({
-        raw,
-        max: columns[index].maxScore,
-        componentId: columns[index].componentId,
-        percentage: (raw / columns[index].maxScore) * 100
-      });
+    if (!isNaN(raw)) {
+      if (columns[index]) {
+        items.push({
+          raw,
+          max: columns[index].maxScore,
+          componentId: columns[index].componentId,
+          percentage: (raw / columns[index].maxScore) * 100
+        });
+      } else {
+        const inferredMax = raw <= 10 ? 10 : raw <= 15 ? 15 : raw <= 20 ? 20 : raw <= 30 ? 30 : 100;
+        items.push({
+          raw,
+          max: inferredMax,
+          componentId: `legacy_${index}`,
+          percentage: (raw / inferredMax) * 100
+        });
+      }
     }
   });
 
@@ -46,7 +61,7 @@ export const calculateCaTotal = (caScores = [], settings) => {
 
   let averagePercentage = 0;
 
-  if (settings.caModel === 'simple_mean') {
+  if (!settings.caModel || settings.caModel === 'simple_mean') {
     // Simple Mean: Sum of all entered raw scores divided by sum of their respective max scores
     const sumRaw = items.reduce((acc, item) => acc + item.raw, 0);
     const sumMax = items.reduce((acc, item) => acc + item.max, 0);
@@ -82,9 +97,9 @@ export const calculateCaTotal = (caScores = [], settings) => {
   }
 
   // Scale the final percentage to the configured caWeight
-  const maxCaWeight = Number(settings?.caWeight) || 100;
-  const scaledScore = averagePercentage * (settings.caWeight / 100);
-  return Math.min(maxCaWeight, Math.max(0, Math.round(scaledScore)));
+  const scaledScore = averagePercentage * (effectiveCaWeight / 100);
+  if (!Number.isFinite(scaledScore)) return 0;
+  return Math.min(effectiveCaWeight, Math.max(0, Math.round(scaledScore)));
 };
 
 /**
@@ -94,11 +109,16 @@ export const calculateCaTotal = (caScores = [], settings) => {
  * @returns {number}
  */
 export const calculateExamTotal = (examScore, settings) => {
-  if (!settings || isNaN(parseFloat(examScore))) return 0;
-  const maxExamWeight = Number(settings?.examWeight) || 100;
+  if (examScore === '' || examScore === null || examScore === undefined || isNaN(parseFloat(examScore))) return 0;
+  const caWeightNum = Number(settings?.caWeight);
+  const examWeightNum = Number(settings?.examWeight);
+  const effectiveExamWeight = Number.isFinite(examWeightNum) && examWeightNum > 0
+    ? examWeightNum
+    : (Number.isFinite(caWeightNum) && caWeightNum > 0 && caWeightNum < 100 ? (100 - caWeightNum) : 70);
   const raw = Math.min(100, Math.max(0, parseFloat(examScore)));
-  const scaled = raw * (settings.examWeight / 100);
-  return Math.min(maxExamWeight, Math.max(0, Math.round(scaled)));
+  const scaled = raw * (effectiveExamWeight / 100);
+  if (!Number.isFinite(scaled)) return 0;
+  return Math.min(effectiveExamWeight, Math.max(0, Math.round(scaled)));
 };
 
 /**
