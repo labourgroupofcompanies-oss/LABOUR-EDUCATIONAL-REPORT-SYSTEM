@@ -34,7 +34,7 @@ async function sanitizeNavigationResponse(res) {
 
 async function seedAppShellCache() {
   try {
-    const res = await fetch('/index.html', { cache: 'no-cache', credentials: 'same-origin' });
+    const res = await fetch('/', { cache: 'no-cache', credentials: 'same-origin' });
     if (res && res.ok) {
       const clean = await sanitizeNavigationResponse(res);
       const cache = await self.caches.open(APP_SHELL_CACHE);
@@ -90,11 +90,11 @@ self.addEventListener('fetch', (event) => {
 
   event.respondWith(
     (async () => {
-      // 1. Network-first for SPA shell (with 4s timeout so weak connections fall back fast)
+      // 1. Network-first for SPA shell via '/' (avoids Cloudflare Workers /index.html -> / 307 redirect)
       try {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         const timer = controller ? setTimeout(() => controller.abort(), 4000) : null;
-        const netRes = await fetch('/index.html', {
+        const netRes = await fetch('/', {
           cache: 'no-cache',
           credentials: 'same-origin',
           ...(controller ? { signal: controller.signal } : {})

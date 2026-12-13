@@ -306,11 +306,14 @@ if (typeof window !== 'undefined') {
       (async () => {
         try {
           const precacheMatch = await window.caches.match('/index.html', { ignoreSearch: true });
-          if (!precacheMatch) {
-            const res = await fetch('/index.html', { cache: 'no-cache' });
+          if (!precacheMatch || precacheMatch.redirected) {
+            const res = await fetch('/', { cache: 'no-cache' });
             if (res && res.ok) {
+              const cleanShell = res.redirected
+                ? new Response(await res.blob(), { status: 200, headers: res.headers })
+                : res;
               const shellCache = await window.caches.open('labour-edu-app-shell-v1');
-              await shellCache.put('/index.html', res.clone());
+              await shellCache.put('/index.html', cleanShell);
             }
           }
           const reg = await navigator.serviceWorker.getRegistration();
