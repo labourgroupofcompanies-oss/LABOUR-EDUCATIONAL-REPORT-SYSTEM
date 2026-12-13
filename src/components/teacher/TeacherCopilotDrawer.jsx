@@ -133,12 +133,17 @@ const TeacherCopilotDrawer = () => {
       if (!questionText?.trim() || loading || !user?.schoolId) return;
 
       const userMessage = { sender: 'user', text: questionText.trim() };
-      setMessages(prev => [...prev, userMessage]);
+      let historySnapshot = [];
+      setMessages(prev => {
+        historySnapshot = [...prev, userMessage];
+        return historySnapshot;
+      });
       setLoading(true);
 
       try {
         const response = await askTeacherAgent(questionText.trim(), user, {
-          currentRoute: location.pathname
+          currentRoute: location.pathname,
+          history: historySnapshot
         });
         setMessages(prev => [
           ...prev,
@@ -147,7 +152,9 @@ const TeacherCopilotDrawer = () => {
             text: response.text,
             suggestions: response.suggestions,
             actions: response.actions || [],
-            source: 'offline'
+            queryTimeMs: response.queryTimeMs,
+            source: response.source || 'offline',
+            provider: response.provider
           }
         ]);
       } catch (_) {

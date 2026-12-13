@@ -9,6 +9,7 @@ import {
 } from '../../services/headteacherAIActionService';
 import db from '../../lib/db';
 import AICopilotShell from '../common/AICopilotShell';
+import { isAdminRole } from '../../utils/scoreKeyUtils';
 
 const buildWelcomeMessage = (schoolName) => ({
   sender: 'agent',
@@ -35,12 +36,7 @@ const HeadteacherCopilotDrawer = () => {
   const [loading, setLoading] = useState(false);
   const [executingIdx, setExecutingIdx] = useState(null);
 
-  const isHeadteacher =
-    (user?.role === 'super_admin' ||
-      user?.isImpersonating ||
-      user?.role === 'headteacher' ||
-      user?.role === 'admin') &&
-    !!user?.schoolId;
+  const isHeadteacher = isAdminRole(user) && !!user?.schoolId;
 
   const schoolInfo = useLiveQuery(
     () => (user?.schoolId ? db.schools.get(user.schoolId) : null),
@@ -155,7 +151,8 @@ const HeadteacherCopilotDrawer = () => {
             suggestions: response.suggestions,
             actions: response.actions || [],
             queryTimeMs: response.queryTimeMs,
-            source: response.source
+            source: response.source,
+            provider: response.provider
           }
         ]);
       } catch (_) {

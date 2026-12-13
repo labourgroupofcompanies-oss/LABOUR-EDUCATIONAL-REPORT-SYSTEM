@@ -888,7 +888,7 @@ const AICopilotShell = ({
                               {m.source === 'security'
                                 ? '🛡️ Security Guardrail'
                                 : m.source === 'cloud' || m.source === 'gemini'
-                                  ? '✨ AI Assistant'
+                                  ? `✨ ${m.provider ? `${m.provider} ` : ''}AI Assistant`
                                   : '⚡ Verified School Records'}
                             </span>
 

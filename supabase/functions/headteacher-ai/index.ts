@@ -700,7 +700,8 @@ serve(async (req) => {
     if (!authHeader) return errorResponse("Missing Authorization header", 401);
 
     const body = await req.json();
-    const { message, history = [], schoolContext = {} } = body;
+    const { message, history = [], schoolContext = {}, roleType = "headteacher" } = body;
+    const isTeacherMode = String(roleType || "").toLowerCase() === "teacher";
 
     if (!message || typeof message !== "string") {
       return errorResponse("Message is required", 400);
@@ -793,12 +794,12 @@ STRICT SECURITY & OPERATING RULES:
     }
 
     if (groqKey) {
-      // Try llama-3.3-70b-versatile first (best tool-calling & higher TPM),
-      // with tighter 6.5s timeouts so fallbacks aren't starved by the 19s budget.
+      // Try openai/gpt-oss-20b first (fastest sub-second tool-calling & highest free-tier availability),
+      // followed by llama-3.3-70b-versatile, openai/gpt-oss-120b, and llama-3.1-8b-instant.
       for (const groqModel of [
+        "openai/gpt-oss-20b",
         "llama-3.3-70b-versatile",
         "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
         "llama-3.1-8b-instant",
       ]) {
         attempts.push({
@@ -813,6 +814,7 @@ STRICT SECURITY & OPERATING RULES:
               systemInstruction,
               history: recentHistory,
               message,
+              disableTools: isTeacherMode,
             }),
         });
       }

@@ -33,7 +33,15 @@ export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
     // and route network/HTTP errors into real-time system error tracker
     fetch: async (url, options = {}) => {
       try {
-        const res = await fetch(url, { ...options, keepalive: true });
+        const bodyLen =
+          typeof options.body === 'string'
+            ? options.body.length
+            : options.body instanceof ArrayBuffer
+              ? options.body.byteLength
+              : 0;
+        // Chromium rejects fetch({ keepalive: true }) when payload >= 64 KiB
+        const useKeepalive = bodyLen < 48000;
+        const res = await fetch(url, { ...options, ...(useKeepalive ? { keepalive: true } : {}) });
         if (!res.ok && res.status >= 400) {
           try {
             const cloned = res.clone();

@@ -24,13 +24,17 @@ import authService from './authService';
 import { createSupportTicket } from './operationsService';
 import { DEFAULT_GRADING_SCALE } from '../lib/grading';
 
+const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+
 // ─── Strict Allowlists & Security Constants ──────────────────────────────────
 const ALLOWED_HEADTEACHER_ROLES = new Set([
   'super_admin',
   'headteacher',
   'head_teacher',
   'admin',
-  'school_admin'
+  'school_admin',
+  'proprietor'
 ]);
 
 const ALLOWED_ROUTES = new Set([
@@ -437,26 +441,40 @@ export const askRealHeadteacherAI = async (userQuery, schoolId, options = {}) =>
   let timerId = null;
   try {
     const schoolContext = await buildSchoolContext(cleanSchoolId, currentRoute);
-    const timeoutPromise = new Promise((_, reject) => {
-      timerId = setTimeout(() => reject(new Error('AI request timed out')), 22000);
-    });
-    const { data, error } = await Promise.race([
-      supabase.functions.invoke('headteacher-ai', {
-        body: {
-          message: String(userQuery || '').trim().slice(0, 2000),
-          history: history.slice(-4).map(m => ({
-            sender: m.sender,
-            text: String(m.text || '').slice(0, 450)
-          })),
-          schoolContext
-        }
+    if (!SUPABASE_URL || !SUPABASE_ANON_KEY) {
+      throw new Error('Supabase configuration missing');
+    }
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    timerId = controller ? setTimeout(() => controller.abort(), 22000) : null;
+
+    // Authenticate to the stateless headteacher-ai Edge Function gateway with VITE_SUPABASE_ANON_KEY
+    // rather than supabase.functions.invoke() so expired 1-hour user JWTs or legacy-secret tokens
+    // NEVER trigger 401 UNAUTHORIZED_LEGACY_JWT gateway rejections.
+    const rawRes = await fetch(`${SUPABASE_URL}/functions/v1/headteacher-ai`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+        'x-app-name': 'labour-edu-report-system'
+      },
+      body: JSON.stringify({
+        roleType: 'headteacher',
+        message: String(userQuery || '').trim().slice(0, 2000),
+        history: history.slice(-4).map(m => ({
+          sender: m.sender,
+          text: String(m.text || '').slice(0, 450)
+        })),
+        schoolContext
       }),
-      timeoutPromise
-    ]);
+      ...(controller ? { signal: controller.signal } : {})
+    });
     if (timerId) clearTimeout(timerId);
 
-    if (error || !data?.success) {
-      console.warn('[HeadteacherAI] Falling back to local assistant:', error?.message || data?.error, data?.providerErrors || '');
+    const data = await rawRes.json().catch(() => null);
+    if (!rawRes.ok || !data?.success) {
+      console.warn('[HeadteacherAI] Falling back to local assistant:', `HTTP ${rawRes.status}`, data?.error || data?.message, data?.providerErrors || '');
       const fallbackRes = await askHeadteacherAgent(userQuery, cleanSchoolId, { currentRoute });
       return { ...fallbackRes, source: 'offline' };
     }
@@ -508,7 +526,8 @@ export const askRealHeadteacherAI = async (userQuery, schoolId, options = {}) =>
         actions: queryRes.actions || [],
         suggestions: queryRes.suggestions || [],
         queryTimeMs: Math.round(performance.now() - startTime),
-        source: 'offline'
+        source: 'cloud',
+        provider: data.provider || 'Groq'
       };
     }
 

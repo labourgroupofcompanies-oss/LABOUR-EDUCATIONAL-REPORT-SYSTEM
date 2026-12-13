@@ -15,6 +15,20 @@ import db from '../lib/db';
 import { assertSchoolContext } from '../repositories/tenantGuard';
 import { findBestActivityGuide, isDataOrCensusQuery, findTopActivitySuggestions } from './portalActivityAssistant';
 import { referralService } from './referralService';
+import { getTeacherIdentifierSet, isAssignmentForTeacher } from '../utils/teacherUtils';
+
+const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY || '';
+const TEACHER_ALLOWED_ROUTES = new Set([
+  '/',
+  '/scores',
+  '/class-remarks',
+  '/p-update',
+  '/reports',
+  '/referrals',
+  '/manuals',
+  '/settings'
+]);
 
 /**
  * Normalize input query
@@ -83,10 +97,9 @@ export const askTeacherAgent = async (userQuery, user, pageContext = {}) => {
     const currentYear = schoolInfo?.currentAcademicYear || '';
     const currentTerm = schoolInfo?.currentTerm || 'Term 1';
 
-    // Filter assignments for this specific teacher
-    const myAssignments = allAssignments.filter(a =>
-      a.teacherId === userId || String(a.teacherId) === String(userId)
-    );
+    // Filter assignments for this specific teacher (across UUID, staffId, email tokens)
+    const idTokens = await getTeacherIdentifierSet(user, db);
+    const myAssignments = allAssignments.filter(a => isAssignmentForTeacher(a, idTokens, user));
 
     // Build Maps for fast lookup
     const classMap = new Map();
@@ -789,7 +802,89 @@ ${!isOnline ? `⚠️ **Working Offline**: You can continue entering marks and g
       };
     }
 
-    // ── 11. GENERAL SMART FALLBACK ──
+    // ── 11. LIVE GROQ AI CONVERSATIONAL & PEDAGOGICAL ASSISTANT (ONLINE) + SMART FALLBACK ──
+    if (typeof navigator !== 'undefined' && navigator.onLine && SUPABASE_URL && SUPABASE_ANON_KEY) {
+      try {
+        const assignedSummary = myAssignments
+          .slice(0, 12)
+          .map(a => {
+            const cName = classMap.get(Number(a.classId))?.name || `Class ${a.classId}`;
+            const sName = a.subjectId ? (subjectMap.get(Number(a.subjectId))?.name || `Subject ${a.subjectId}`) : 'Class Teacher';
+            return `${cName} (${sName})`;
+          })
+          .join(', ') || 'None assigned yet';
+
+        const submittedCnt = myScores.filter(s => Boolean(s.isSubmitted)).length;
+        const draftCnt = myScores.length - submittedCnt;
+        const history = Array.isArray(pageContext?.history) ? pageContext.history : [];
+
+        const teacherPrompt = `[TEACHER PORTAL MODE — User is Classroom/Subject Teacher "${user.fullName || 'Teacher'}", NOT Headteacher. Assigned classes/subjects: ${assignedSummary}. Students in assigned classes: ${myLearners.length}. Recorded marks: ${myScores.length} (${submittedCnt} submitted, ${draftCnt} draft). Current page: ${pageContext?.currentRoute || '/'}. Do NOT call any write/delete admin tools and do NOT share school financial/wallet figures. Answer the teacher's question directly, concisely, and helpfully (you may call navigate_to_page only for /scores, /class-remarks, /p-update, /reports, /referrals, /manuals, /settings, or /).] Teacher asks: ${userQuery}`;
+
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timerId = controller ? setTimeout(() => controller.abort(), 16000) : null;
+        const rawRes = await fetch(`${SUPABASE_URL}/functions/v1/headteacher-ai`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: SUPABASE_ANON_KEY,
+            Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+            'x-app-name': 'labour-edu-report-system'
+          },
+          body: JSON.stringify({
+            roleType: 'teacher',
+            message: teacherPrompt.slice(0, 1950),
+            history: history.slice(-4).map(m => ({
+              sender: m.sender,
+              text: String(m.text || '').slice(0, 350)
+            })),
+            schoolContext: {
+              schoolName,
+              academicYear: currentYear,
+              currentTerm,
+              currentRoute: pageContext?.currentRoute || '/',
+              learnerCount: myLearners.length
+            }
+          }),
+          ...(controller ? { signal: controller.signal } : {})
+        });
+        if (timerId) clearTimeout(timerId);
+
+        const data = await rawRes.json().catch(() => null);
+        if (rawRes.ok && data?.success && (data.reply || data.proposedAction?.name === 'navigate_to_page')) {
+          const navActions = [];
+          if (
+            data.proposedAction?.name === 'navigate_to_page' &&
+            TEACHER_ALLOWED_ROUTES.has(String(data.proposedAction.args?.route || '').trim())
+          ) {
+            navActions.push({
+              label: String(data.proposedAction.args?.label || 'Open Screen').slice(0, 40),
+              route: String(data.proposedAction.args.route).trim(),
+              icon: 'fa-arrow-up-right-from-square'
+            });
+          }
+          const cleanReply =
+            data.reply && !data.reply.includes('tap the confirmation button below')
+              ? data.reply
+              : 'Tap the shortcut below to open that screen, or ask me anything about your classes, student remarks, or score entry.';
+
+          return {
+            text: cleanReply,
+            actions: navActions,
+            suggestions: [
+              'What is my score entry progress?',
+              'Which students are missing scores?',
+              'Show my assigned classes'
+            ],
+            queryTimeMs: Math.round(performance.now() - startTime),
+            source: 'cloud',
+            provider: data.provider || 'Groq'
+          };
+        }
+      } catch (cloudErr) {
+        console.warn('[TeacherAgent] Cloud AI fallback notice:', cloudErr?.message || cloudErr);
+      }
+    }
+
     // Try to find the top matching activity guides from the user's description
     const topGuides = findTopActivitySuggestions(userQuery, 'teacher', 3);
 
